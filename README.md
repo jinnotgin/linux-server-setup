@@ -25,17 +25,28 @@ One Python 3 script for a fresh systemd VPS. Target systems are Debian 12/13 and
 
 ## Profiles and ports
 
-Choose proxy setup explicitly. Supply a public DNS name pointing directly at the VPS. VLESS and Trojan require an existing trusted full-chain PEM and matching unencrypted key, both referenced by absolute paths. Run `sudo vps-kit refresh` after certificate renewal, ideally from the ACME deploy hook. Xray terminates TLS directly. No Nginx, certificate issuer or cover website is installed.
+Choose proxy setup explicitly. Enter a public DNS name or IPv4 address for the VPS. The interactive default for a fresh installation is Vision, plus Hysteria 2 when the kernel reports at least 384 MiB. Existing selections are preserved at the prompt. These are starting points, not capacity guarantees. One pinned Xray process serves all profiles. This keeps the service count low. We haven't benchmarked it against standalone Hysteria.
 
-| Service | Direct | Via WARP |
-|---|---|---|
-| VLESS XHTTP TLS | 443 TCP | 444 TCP |
-| Trojan TLS | 8443 TCP | 8444 TCP |
-| Shadowsocks 2022 AES-128-GCM | 8388 TCP/UDP | 8389 TCP/UDP |
+| Config ID | Profile | Direct | Via WARP |
+|---|---|---|---|
+| vision | VLESS Vision REALITY | 10443 TCP | 10444 TCP |
+| hy2 | Hysteria 2 | 443 UDP | 444 UDP |
+| xreality | VLESS XHTTP REALITY | 11443 TCP | 11444 TCP |
+| vless | VLESS XHTTP TLS | 443 TCP | 444 TCP |
+| trojan | Trojan TLS | 8443 TCP | 8444 TCP |
+| ss | Shadowsocks 2022 AES-128-GCM | 8388 TCP/UDP | 8389 TCP/UDP |
 
-Open only selected ports at the provider. Each credential gets both paths when WARP is enabled. Direct supports forwarding UDP with compatible clients. Trojan carries datagrams inside its TLS connection. **WARP profiles only forward TCP.** The server rejects UDP on these profiles, including Shadowsocks datagrams. Xray sends WARP traffic to SOCKS5 on loopback port 40001 without a direct fallback. Use a dedicated Cloudflare client installation. Enabling this option accepts Cloudflare's terms, registers if needed and changes the client's mode. The installer checks Cloudflare's trace response. Check both exit addresses using your actual client before relying on them. A failed setup can leave the vendor daemon installed.
+Open only the selected ports at the provider. The existing vless profile keeps its original ports. REALITY profiles share a generated server key pair and short ID. Supply a separate reachable TLS 1.3 hostname on port 443 for `target`, preferably a site you control supporting HTTP/2. These profiles don't need a local certificate. The hy2, vless and trojan options require an existing trusted full chain and matching unencrypted key, both absolute PEM paths matching the VPS hostname. Run `sudo vps-kit refresh` after renewal. Xray handles TLS directly. No certificate issuer or Nginx is installed.
 
-The default recommendation is VLESS over XHTTP. [Xray's WebSocket guide](https://xtls.github.io/en/config/transports/websocket.html) recommends XHTTP because of identifiable HTTP/1.1 characteristics. The pinned build warns about deprecation of Trojan and Shadowsocks and the blackhole outbound. These compatibility options need retesting on upgrades. [GFW Report measurements](https://gfw.report/publications/usenixsecurity23/en/) document passive detection of encrypted streams. No protocol guarantees reachability. Test from the intended networks. A shared IP means blocking one service may affect all the others. See also [Xray's Shadowsocks configuration](https://xtls.github.io/en/config/inbounds/shadowsocks.html) and [Cloudflare proxy modes](https://developers.cloudflare.com/warp-client/warp-modes/).
+[REALITY](https://github.com/XTLS/REALITY) and [XHTTP](https://github.com/XTLS/Xray-core/discussions/4113) are separate choices. XHTTP with REALITY remains optional given a [report of intermittent stalls](https://github.com/XTLS/Xray-core/discussions/7766) on this version. [Xray's native Hysteria transport](https://xtls.github.io/en/config/transports/hysteria.html) provides a QUIC alternative where UDP is usable. The pinned build warns about the deprecation of Trojan, Shadowsocks and the blackhole outbound. Retest before upgrading. [Independent measurements](https://gfw.report/publications/usenixsecurity25/en/) document selective QUIC blocking. No profile guarantees reachability. Test from the intended networks.
+
+### WARP and UDP
+
+The transport to the VPS and the traffic leaving it are separate. Hysteria 2 always connects via UDP, even when forwarding a TCP application stream. Direct profiles allow UDP forwarding with compatible clients.
+
+- With `"warp": true`, the installer accepts Cloudflare terms, registers a dedicated client if needed and changes it to local proxy mode on 127.0.0.1 port 40001. This mode rejects application UDP on WARP profiles. [Cloudflare's mode documentation](https://developers.cloudflare.com/warp-client/warp-modes/) describes SOCKS5 without guaranteeing UDP ASSOCIATE. Xray has no direct fallback for WARP profiles.
+- For opt-in UDP, set `"warp": true, "warp_port": 40002` or select an existing gateway interactively. Supply the actual port of a separately provisioned, trusted loopback SOCKS5 gateway routing both TCP and UDP over WARP. This option leaves the vendor daemon untouched. Use an isolated gateway with its own tunnel and fail-closed routing. Do not switch the whole VPS to full tunnel as that can change SSH and direct egress.
+- Setup and timed checks require a WARP HTTPS trace and, for an external gateway, an IPv4 UDP ASSOCIATE and DNS reply from 1.1.1.1. The DNS round trip verifies UDP forwarding only. It cannot prove the UDP exit address. Verify that independently with a controlled external endpoint. The script does not provision an isolated WARP tunnel or continuously enforce gateway behavior.
 
 ## Day two
 
@@ -52,7 +63,7 @@ sudo vps-kit remove proxy
 sudo vps-kit remove monitor
 ```
 
-Run only the actions you intend. Removing the last protocol or the whole proxy deletes all managed proxy credentials, generated configuration, unit and binary. Removing WARP profiles with `remove warp` also disconnects the client. Removing the whole proxy leaves vendor clients alone. `remove tailscale` disables managed SSH and peer relay settings while retaining tailnet membership. Avoid running this from a Tailscale SSH session. Package repositories, shared packages, sudo users, hardening and firewall defaults remain. The script reconciles its tagged UFW rules. Review `ufw status verbose` afterward. It never purges the host or resets the firewall. Preserve a snapshot if full rollback is needed.
+Run only the actions you intend. Removing the last protocol or the whole proxy deletes all managed proxy credentials, generated configuration, unit and binary. Removing WARP profiles with `remove warp` also disconnects the managed client but leaves an external gateway alone. Removing the whole proxy leaves vendor clients alone. `remove tailscale` disables managed SSH and peer relay settings while retaining tailnet membership. Avoid running this from a Tailscale SSH session. Package repositories, shared packages, sudo users, hardening and firewall defaults remain. The script reconciles its tagged UFW rules. Review `ufw status verbose` afterward. It never purges the host or resets the firewall. Preserve a snapshot if full rollback is needed.
 
 State and TLS copies live in the root-only directory `/etc/vps-kit`. Protect backups. A fresh setup with no active swap adds a 512 MiB swap file and fstab entry. This needs a compatible filesystem, 1.5 GiB free and kernel permission. Restricted containers and some copy-on-write filesystems may reject it. Only use `remove swap` with enough available RAM to page everything back in.
 
@@ -70,7 +81,7 @@ The example upgrades packages, enables UFW and installs the timer. It omits acco
 
 - SSH requires `"ssh": 2222`, `"admin": "ops"`, `"public_key": "ssh-ed25519 ..."` and `"password"` with a unique secret. Remove the plaintext password file after use. Reapplying the same admin and port leaves the existing password and key unchanged. Finalization is always separate.
 - Set `"tailscale": true` and supply `"tailscale_key_file"` with an absolute path to a mode 600 file containing a short-lived auth key for unattended enrollment. Otherwise follow the sign-in URL. Configure [peer relay grants](https://tailscale.com/docs/features/peer-relay) and Tailscale SSH policy separately. Permit UDP 40000 for peer relay and UDP 41641 for direct connectivity. Verify with `tailscale netcheck` and `tailscale ping` from a peer. Direct connectivity generally performs best. This does not advertise an exit node or subnet routes.
-- Supply `"protocols": ["vless", "trojan", "ss"]` or a subset, `"host"`, PEM paths `"cert"` and `"key"` for TLS, initial `"count": 2` and optional `"warp": true`. Specifying protocols replaces the enabled list and defaults WARP to off. Omit protocols to leave them alone. Use add/revoke after initial creation.
+- Supply `"protocols": ["vision", "hy2"]` or a list of IDs from the table, `"host"`, `"target"` for REALITY, PEM paths `"cert"` and `"key"` for TLS, initial `"count": 2` and optional `"warp": true`. Specifying protocols replaces the enabled list and defaults WARP to off. Omit protocols to leave them alone. Use add/revoke after initial creation.
 - Boolean setup switches generally enable or skip steps. Use explicit removal commands to uninstall. Package upgrades use apt without removals. Xray is pinned separately to 26.12.22 and verified by architecture-specific SHA-256. Review new release digests before changing pins. Vendor apt signing keys are also pinned.
 - With `"monitor": true`, a systemd timer checks services and listeners at minutes 00, 20 and 40. It also checks tailnet state and WARP when managed. Set `"heartbeat"` to an external HTTPS success URL for missed-ping alerts. Configure the receiver for 20 minutes plus grace. Without it, only the local journal records the result. Inspect with `journalctl -u vps-health`. Reapply monitor setup after updating the script to refresh its private copy.
 
@@ -80,10 +91,10 @@ Native systemd keeps the host free of a container engine and a public management
 
 At 128 MiB, start with SSH, swap and monitoring, then trial one service at a time. At 256 MiB, measure memory pressure under load before enabling WARP. Start full-stack evaluation at 512 MiB or higher. These are rollout recommendations, not measured minimums. Check `free -m`, `vmstat 1` and kernel OOM logs. Swap cannot guarantee service availability.
 
-For multiple servers, run one separate dashboard on a larger tailnet node. Start with a heartbeat receiver and inventory keyed by tailnet name. Collect uptime, RAM, disk and service health via restricted SSH. Keep privileged changes separate from read-only metrics, with per-host access controls and an audit log. Roll out to a canary before batches. Do not collect private keys or proxy URIs in the dashboard. A web UI is outside this installer.
+For multiple servers, run the [separate fleet console](dashboard/README.md) on a trusted Tailscale controller. Start a local demo with `python3 dashboard/server.py --demo` and visit http://127.0.0.1:8765. Only demo mode uses simulated data. The live single-operator UI collects current stats and can add or revoke credentials and reload proxy configuration via restricted SSH. Test authentication and the command allowlist with `python3 tests/dashboard.py`.
 
 ## Reproduce the mock VPS tests
 
-Run `tests/run.sh` (default Debian 12) or prefix it with `BASE=debian:trixie-slim`, `BASE=ubuntu:22.04` or `BASE=ubuntu:24.04`. Run with Docker, Python 3, curl, shasum and unzip. It downloads the pinned core and runs unprivileged Docker test environments (root inside the container, no host networking or privileged mode). Real Xray clients send HTTP requests over all six profiles to distinguish direct and simulated WARP paths. Only the test config allows the loopback HTTP target. Tests also generate QR codes, create a sudo user, check sshd settings, sign in with a key and simulate UFW inventory, swap setup, timer installation and removal.
+Run `tests/run.sh` (default Debian 12) or prefix it with `BASE=debian:trixie-slim`, `BASE=ubuntu:22.04` or `BASE=ubuntu:24.04`. Run with Docker, Python 3, curl, shasum and unzip. It downloads the pinned core and runs unprivileged Docker test environments (root inside the container, no host networking or privileged mode). Real Xray clients send HTTP requests over all twelve profiles to distinguish direct and simulated WARP paths. A Hysteria 2 client also sends a UDP DNS probe through the mock SOCKS5 relay. Only the test config allows the loopback HTTP target. Tests also generate QR codes, create a sudo user, check sshd settings, sign in with a key and simulate UFW inventory, swap setup, timer installation and removal.
 
-These tests exclude live systemd, host firewall enforcement, swap activation, Cloudflare and Tailscale enrollment, certificate renewal, UDP traffic, real client QR import and connectivity from China. Before fleet deployment, test those on a disposable VM, reboot, verify both SSH paths and timer persistence, revoke a credential and confirm that only the intended profiles stop working.
+These tests exclude live systemd, host firewall enforcement, swap activation, Cloudflare and Tailscale enrollment, certificate renewal, actual WARP egress, real client QR import and connectivity from China. Before fleet deployment, test those on a disposable VM, reboot, verify both SSH paths and timer persistence, revoke a credential and confirm that only the intended profiles stop working.

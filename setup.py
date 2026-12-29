@@ -31,7 +31,9 @@ BUILDS = {
     "amd64": ("64", "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"),
     "arm64": ("arm64-v8a", "8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6"),
 }
-PORTS = {"vless": 443, "trojan": 8443, "ss": 8388}
+REALITY = {"vision", "xreality"}
+TLS = {"vless", "hy2", "trojan"}
+PORTS = {"vision": 10443, "xreality": 11443, "hy2": 443, "vless": 443, "trojan": 8443, "ss": 8388}
 METHOD = "2022-blake3-aes-128-gcm"
 
 
@@ -104,8 +106,9 @@ def published(s):
     for proto in s.get("protocols", []):
         for offset in [0, 1] if s.get("warp") else [0]:
             port = str(PORTS[proto] + offset)
-            ports.add(port + "/tcp")
-            if proto == "ss":
+            if proto != "hy2":
+                ports.add(port + "/tcp")
+            if proto in ("ss", "hy2"):
                 ports.add(port + "/udp")
     return ports
 
@@ -227,6 +230,7 @@ def add(s, count):
             "vless": str(uuid.uuid4()),
             "trojan": secrets.token_hex(24),
             "ss": psk(),
+            "hy2": secrets.token_urlsafe(24),
         }
         print("Created", name)
 
@@ -237,38 +241,79 @@ def profiles(s):
             yield proto, PORTS[proto] + warp, "warp" if warp else "direct"
 
 
+def prepare(s):
+    for user in s["users"].values():
+        user.setdefault("hy2", secrets.token_urlsafe(24))
+    if REALITY.intersection(s["protocols"]) and "private" not in s:
+        pair = out(BIN, "x25519").splitlines()
+        s.update(private=pair[0].split(": ")[1], public=pair[1].split(": ")[1], sid=secrets.token_hex(8))
+
+
 def config(s):
     inbounds, rules = [], []
-    outs = [{"protocol": "freedom", "tag": "direct"}, {"protocol": "blackhole", "tag": "reject"}]
+    outs = [{"protocol": "freedom", "tag": "direct"}]
     if s.get("warp"):
         outs.append(
-            {"protocol": "socks", "tag": "warp", "settings": {"address": "127.0.0.1", "port": 40001}}
+            {
+                "protocol": "socks",
+                "tag": "warp",
+                "settings": {"address": "127.0.0.1", "port": s.get("warp_port", 40001)},
+            }
         )
+        if not s.get("warp_udp"):
+            outs.append({"protocol": "blackhole", "tag": "reject"})
     for proto, port, route in profiles(s):
         tag = proto + "-" + route
-        clients = [
-            dict(email=n + "@vps.local", **{"id" if proto == "vless" else "password": u[proto]})
-            for n, u in s["users"].items()
-        ]
-        obj = {"tag": tag, "port": port, "protocol": proto, "settings": {"clients": clients}}
+        protocol = {"ss": "shadowsocks", "hy2": "hysteria", "trojan": "trojan"}.get(proto, "vless")
+        clients = []
+        for name, user in s["users"].items():
+            client = {"email": name + "@vps.local"}
+            if protocol == "vless":
+                client.update(id=user["vless"])
+                if proto == "vision":
+                    client.update(flow="xtls-rprx-vision")
+            elif proto == "hy2":
+                client.update(auth=user[proto])
+            else:
+                client.update(password=user[proto])
+            clients.append(client)
+        settings = {"clients": clients}
+        obj = {"tag": tag, "port": port, "protocol": protocol, "settings": settings}
+        if protocol == "vless":
+            settings["decryption"] = "none"
         if proto == "ss":
-            obj.update(protocol="shadowsocks")
-            obj["settings"].update(method=METHOD, password=s["psk"], network="tcp,udp")
+            settings.update(method=METHOD, password=s["psk"], network="tcp,udp")
         else:
-            cert = {
-                "certificate": Path(s["cert"]).read_text().splitlines(),
-                "key": Path(s["key"]).read_text().splitlines(),
-            }
-            stream = {"security": "tls", "tlsSettings": {"certificates": [cert]}}
-            if proto == "vless":
-                obj["settings"]["decryption"] = "none"
+            if proto in REALITY:
+                stream = {
+                    "network": "raw",
+                    "security": "reality",
+                    "realitySettings": {
+                        "target": s["target"] + ":443",
+                        "serverNames": [s["target"]],
+                        "privateKey": s["private"],
+                        "shortIds": [s["sid"]],
+                    },
+                }
+            else:
+                cert = {
+                    "certificate": Path(s["cert"]).read_text().splitlines(),
+                    "key": Path(s["key"]).read_text().splitlines(),
+                }
+                stream = {"security": "tls", "tlsSettings": {"certificates": [cert]}}
+            if proto in ("vless", "xreality"):
                 stream.update(network="xhttp", xhttpSettings={"path": s["path"]})
+            if proto == "hy2":
+                obj["settings"] = {"version": 2, "users": clients}
+                stream.update(network="hysteria", hysteriaSettings={"version": 2})
+                stream["tlsSettings"]["alpn"] = ["h3"]
             obj["streamSettings"] = stream
         inbounds.append(obj)
         if route == "warp":
-            rules.append(
-                {"type": "field", "inboundTag": [tag], "network": "udp", "outboundTag": "reject"}
-            )
+            if not s.get("warp_udp"):
+                rules.append(
+                    {"type": "field", "inboundTag": [tag], "network": "udp", "outboundTag": "reject"}
+                )
             rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "warp"})
     return {
         "log": {"loglevel": "warning"},
@@ -279,21 +324,30 @@ def config(s):
 
 
 def links(s, name):
-    user = s["users"][name]
-    host = s["host"]
-    for proto, port, route in profiles(s):
-        auth = user[proto]
-        query = ""
-        if proto == "ss":
-            from urllib.parse import quote
+    from urllib.parse import quote, urlencode
 
+    user = s["users"][name]
+    for proto, port, route in profiles(s):
+        scheme = {"vision": "vless", "xreality": "vless", "hy2": "hysteria2"}.get(proto, proto)
+        auth = user["vless" if proto in REALITY else proto]
+        params = {"sni": s["host"]}
+        if proto == "ss":
             auth = METHOD + ":" + quote(s["psk"] + ":" + auth, safe="")
-        else:
-            query = "?security=tls&sni=" + host
-            query += (
-                "&type=xhttp&mode=auto&path=%2F" + s["path"][1:] if proto == "vless" else "&type=tcp"
+            params = {}
+        elif proto in REALITY:
+            params.update(
+                security="reality", sni=s["target"], fp="chrome", pbk=s["public"], sid=s["sid"]
             )
-        yield f"{proto}://{auth}@{host}:{port}{query}#{name}-{proto}-{route}"
+            if proto == "vision":
+                params.update(type="tcp", flow="xtls-rprx-vision")
+        elif proto != "hy2":
+            params.update(security="tls", type="tcp")
+        if proto in ("vless", "xreality"):
+            params.update(type="xhttp", mode="auto", path=s["path"])
+        if scheme == "vless":
+            params.update(encryption="none")
+        query = "?" + urlencode(params) if params else ""
+        yield f"{scheme}://{auth}@{s['host']}:{port}{query}#{name}-{proto}-{route}"
 
 
 def unit(name, body):
@@ -302,6 +356,7 @@ def unit(name, body):
 
 
 def proxy(s):
+    prepare(s)
     path = ROOT / "xray.json"
     candidate = ROOT / "candidate.json"
     write(candidate, json.dumps(config(s)))
@@ -390,7 +445,38 @@ def warp_setup(distro, codename):
     raise ValueError("Cannot confirm WARP egress. Check warp-cli status")
 
 
-def warp_ok():
+def udp_probe(port):
+    """Require a working SOCKS5 UDP association and a DNS round trip."""
+    import socket
+    import struct
+
+    def read(n):
+        data = ctrl.recv(n, socket.MSG_WAITALL)
+        require(len(data) == n, "Short SOCKS response")
+        return data
+
+    with (
+        socket.create_connection(("127.0.0.1", port), timeout=5) as ctrl,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
+    ):
+        udp.settimeout(5)
+        ctrl.sendall(bytes([5, 1, 0]))
+        require(read(2) == bytes([5, 0]), "Expected local unauthenticated SOCKS5")
+        ctrl.sendall(bytes([5, 3, 0, 1]) + bytes(6))
+        require(read(4) == bytes([5, 0, 0, 1]), "Gateway lacks IPv4 UDP ASSOCIATE")
+        require(read(4) in (bytes(4), socket.inet_aton("127.0.0.1")), "Expected loopback relay")
+        udp.connect(("127.0.0.1", struct.unpack("!H", read(2))[0]))
+        header = bytes([0, 0, 0, 1, 1, 1, 1, 1, 0, 53])
+        ident = secrets.token_bytes(2)
+        udp.send(header + ident + bytes.fromhex("010000010000000000000000010001"))
+        reply = udp.recv(4096)
+        require(
+            len(reply) >= 22 and reply.startswith(header + ident) and reply[12] & 128,
+            "UDP DNS probe failed",
+        )
+
+
+def warp_ok(port=40001):
     result = subprocess.run(
         [
             "curl",
@@ -400,7 +486,7 @@ def warp_ok():
             "--noproxy",
             "",
             "--proxy",
-            "socks5h://127.0.0.1:40001",
+            f"socks5h://127.0.0.1:{port}",
             "https://www.cloudflare.com/cdn-cgi/trace",
         ],
         check=False,
@@ -422,9 +508,11 @@ def check(s):
         and json.loads(out("tailscale", "status", "--json"))["BackendState"] != "Running"
     ):
         issues.append("tailnet")
-    if s.get("warp") and not warp_ok():
+    if s.get("warp") and not warp_ok(s.get("warp_port", 40001)):
         issues.append("WARP")
-    listeners = out("ss", "-Hlnpt")
+    if s.get("warp_udp"):
+        udp_probe(s["warp_port"])
+    listeners = out("ss", "-Hlnptu")
     for proto, port, _ in profiles(s):
         if not re.search(rf":{port} .*vps-xray", listeners):
             issues.append(proto + str(port))
@@ -490,9 +578,13 @@ def remove(s, what):
         s.pop("monitor")
     elif what == "warp":
         require(s.get("warp"), "WARP profiles not enabled")
+        managed = "warp_port" not in s
         s["warp"] = False
+        s.pop("warp_port", None)
+        s.pop("warp_udp", None)
         proxy(s)
-        run("warp-cli", "disconnect")
+        if managed:
+            run("warp-cli", "disconnect")
     elif what == "tailscale":
         require(s.get("tailscale"), "Tailscale not managed")
         run("tailscale", "set", "--ssh=false", "--relay-server-port=")
@@ -510,7 +602,21 @@ def remove(s, what):
         BIN.unlink(missing_ok=True)
         for name in ["candidate.json", "xray.json"]:
             (ROOT / name).unlink(missing_ok=True)
-        for key in ["users", "psk", "path", "warp", "host", "cert", "key"]:
+        for key in [
+            "users",
+            "psk",
+            "path",
+            "private",
+            "public",
+            "sid",
+            "target",
+            "warp_port",
+            "warp_udp",
+            "warp",
+            "host",
+            "cert",
+            "key",
+        ]:
             s.pop(key, None)
         s["protocols"] = []
     save(s)
@@ -536,18 +642,26 @@ def prompt(s):
     if not s.get("tailscale"):
         c["tailscale"] = yes("Enable Tailscale SSH and peer relay?")
     if yes("Configure proxy services?"):
-        c["protocols"] = input(
-            "Enabled protocols, space separated [vless] (vless trojan ss): "
-        ).split() or ["vless"]
-        c["host"] = input("Public DNS name: ").strip()
-        if set(c["protocols"]) - {"ss"}:
+        ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
+        default = " ".join(s["protocols"]) or ("vision hy2" if ram >= 384 else "vision")
+        print(f"{ram} MiB RAM. Below 384 MiB, start with Vision alone and measure before adding WARP.")
+        c["protocols"] = (
+            input(f"Protocols: vision hy2 xreality vless ss trojan [{default}]: ") or default
+        ).split()
+        c["host"] = input("Public hostname or IPv4: ").strip()
+        if REALITY.intersection(c["protocols"]):
+            c["target"] = input("REALITY TLS 1.3 target hostname: ").strip()
+        if TLS.intersection(c["protocols"]):
             c.update(cert=input("Fullchain PEM path: "), key=input("Private key PEM path: "))
         if not s["protocols"]:
             c["count"] = int(input("How many credentials? [1] ") or 1)
-        c["warp"] = yes(
-            "Add WARP TCP profiles and accept Cloudflare terms? (dedicated client only)",
-            s.get("warp", False),
-        )
+        if yes("Use an existing local WARP SOCKS5 gateway with UDP?", bool(s.get("warp_port"))):
+            c.update(warp=True, warp_port=int(input("Loopback gateway port: ")))
+        else:
+            c["warp"] = yes(
+                "Add WARP TCP profiles and accept Cloudflare terms? (dedicated client only)",
+                s.get("warp", False),
+            )
     if not s.get("monitor") and yes("Check services every 20 minutes?", True):
         c.update(monitor=True, heartbeat=input("HTTPS success heartbeat URL (blank for journal only): "))
     require(yes("Apply selected changes?"), "Cancelled")
@@ -560,6 +674,8 @@ def apply(s, c, distro, codename):
         not set(c)
         - flags
         - {
+            "target",
+            "warp_port",
             "tailscale_key_file",
             "protocols",
             "admin",
@@ -587,7 +703,7 @@ def apply(s, c, distro, codename):
             not s.get("ssh")
             and type(port) is int
             and 1024 <= port <= 65535
-            and port not in {8388, 8389, 8443, 8444, 40001},
+            and port not in {10443, 10444, 11443, 11444, 8388, 8389, 8443, 8444, 40001},
             "Choose an unused SSH port",
         )
         require(not out("ss", "-Hlnt", "sport", "=", str(port)), "SSH port busy")
@@ -604,11 +720,35 @@ def apply(s, c, distro, codename):
             "Invalid protocols",
         )
         require(re.fullmatch(r"[A-Za-z0-9.-]+", c["host"]), "Expected DNS hostname")
-        if set(p) - {"ss"}:
+        if REALITY.intersection(p):
+            require(
+                re.fullmatch(r"[A-Za-z0-9.-]+", c.get("target", "")) and c["target"] != c["host"],
+                "Provide separate REALITY TLS hostname",
+            )
+        if TLS.intersection(p):
             for k in ["cert", "key"]:
                 require(Path(c[k]).is_absolute() and Path(c[k]).is_file(), "Supply absolute PEM paths")
+    if "warp_port" in c:
+        require(
+            c.get("warp") and type(c["warp_port"]) is int and 1 <= c["warp_port"] <= 65535,
+            "Invalid WARP gateway",
+        )
+        require(warp_ok(c["warp_port"]), "WARP trace failed")
+        udp_probe(c["warp_port"])
     if "protocols" not in c:
         require(not c.get("warp"), "Select protocols for WARP")
+    if c.get("protocols"):
+        ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
+        if ram < 384 and (len(c["protocols"]) > 1 or c.get("warp") or "hy2" in c["protocols"]):
+            print(
+                f"Warning: {ram} MiB RAM. Measure memory under load before enabling multiple services.",
+                file=sys.stderr,
+            )
+        require(
+            s.get("ssh")
+            not in {PORTS[x] + i for x in c["protocols"] for i in range(1 + int(c.get("warp", False)))},
+            "Proxy conflicts with SSH",
+        )
     if c.get("swap", True):
         swap()
     run("apt-get", "update")
@@ -653,13 +793,19 @@ def apply(s, c, distro, codename):
     if c.get("protocols"):
         apt("qrencode")
         install_core()
-        if c.get("warp"):
+        s.pop("warp_port", None)
+        s.pop("warp_udp", None)
+        if "warp_port" in c:
+            s.update(warp_port=c["warp_port"], warp_udp=True)
+        elif c.get("warp"):
             warp_setup(distro, codename)
         if not s["protocols"]:
             s.update(psk=psk(), path="/" + secrets.token_hex(12))
             add(s, c.get("count", 1))
         s.update(protocols=c["protocols"], host=c["host"], warp=c.get("warp", False))
-        if set(s["protocols"]) - {"ss"}:
+        if REALITY.intersection(s["protocols"]):
+            s.update(target=c["target"])
+        if TLS.intersection(s["protocols"]):
             s.update(cert=c["cert"], key=c["key"])
         proxy(s)
         firewall(s)
@@ -667,6 +813,53 @@ def apply(s, c, distro, codename):
         monitor()
         s.update(monitor=True, heartbeat=c.get("heartbeat", ""))
     save(s)
+
+
+def fleet(s):
+    request = json.loads(sys.stdin.buffer.readline(1024))
+    action = request["action"]
+    if action != "status":
+        require(s["protocols"], "No proxy")
+        if action == "add":
+            add(s, 1)
+        elif action == "revoke":
+            require(len(s["users"]) > 1, "Cannot remove last user")
+            del s["users"][request["user"]]
+        else:
+            require(action == "refresh", "Unknown action")
+        proxy(s)
+        print("DONE")
+        return
+    mem = {
+        line.split(":")[0]: int(line.split()[1])
+        for line in Path("/proc/meminfo").read_text().splitlines()
+    }
+    disk = shutil.disk_usage("/")
+    services = {
+        unit: active(unit)
+        for flag, unit in [
+            ("ssh", "ssh"),
+            ("tailscale", "tailscaled"),
+            ("protocols", "vps-proxy"),
+            ("monitor", "vps-health.timer"),
+        ]
+        if s.get(flag)
+    }
+    print(
+        json.dumps(
+            dict(
+                uptime=int(float(Path("/proc/uptime").read_text().split()[0])),
+                total=mem["MemTotal"] // 1024,
+                used=(mem["MemTotal"] - mem["MemAvailable"]) // 1024,
+                disk=round(100 * disk.used / disk.total),
+                load=os.getloadavg()[0],
+                services=services,
+                protocols=s["protocols"],
+                users=list(s.get("users", {})),
+                warp="TCP + UDP" if s.get("warp_udp") else "TCP" if s.get("warp") else "Off",
+            )
+        )
+    )
 
 
 def main():
@@ -714,7 +907,9 @@ def main():
             input("setup / finalize-ssh / add / revoke / qr / refresh / check / remove [setup]: ")
             or "setup"
         )
-    if action == "setup":
+    if action == "fleet":
+        fleet(s)
+    elif action == "setup":
         apply(s, prompt(s), distro, code)
     elif action == "finalize-ssh":
         require(
@@ -733,7 +928,7 @@ def main():
             s,
             value
             or input(
-                "Remove proxy (all credentials), vless, trojan, ss, warp, tailscale features, swap or monitor: "
+                "Remove proxy (all credentials), vision, hy2, xreality, vless, trojan, ss, warp, tailscale features, swap or monitor: "
             ),
         )
     elif action in ("add", "revoke", "refresh", "qr"):

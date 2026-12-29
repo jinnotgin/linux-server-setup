@@ -1,6 +1,7 @@
 """Run real Xray clients against the test server and two distinct local endpoints."""
 
 import json
+import socket
 import socketserver
 import subprocess
 import threading
@@ -18,7 +19,21 @@ class Endpoint(socketserver.StreamRequestHandler):
             assert self.rfile.read(1) == b"\x05"
             self.rfile.read(self.rfile.read(1)[0])
             self.wfile.write(b"\x05\x00")
-            assert self.rfile.read(4) == b"\x05\x01\x00\x01"
+            cmd = self.rfile.read(4)
+            if cmd == bytes([5, 3, 0, 1]):
+                self.rfile.read(6)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
+                    relay.bind(("127.0.0.1", 0))
+                    relay.settimeout(5)
+                    self.wfile.write(
+                        bytes([5, 0, 0, 1, 127, 0, 0, 1]) + relay.getsockname()[1].to_bytes(2, "big")
+                    )
+                    data, addr = relay.recvfrom(2048)
+                    assert data[:10] == bytes([0, 0, 0, 1, 1, 1, 1, 1, 0, 53])
+                    relay.sendto(data[:12] + bytes([129]) + data[13:], addr)
+                    self.rfile.read(1)
+                return
+            assert cmd == bytes([5, 1, 0, 1])
             self.rfile.read(6)
             self.wfile.write(b"\x05\x00\x00\x01" + bytes(6))
         assert self.rfile.readline().startswith(b"GET ")
@@ -35,11 +50,17 @@ def exercise(s):
     for i, (proto, port, route) in enumerate(v.profiles(s)):
         tag = str(i)
         cfg["inbounds"].append(
-            {"port": 10000 + i, "listen": "127.0.0.1", "protocol": "socks", "tag": tag}
+            {
+                "port": 10000 + i,
+                "listen": "127.0.0.1",
+                "protocol": "socks",
+                "settings": {"udp": True},
+                "tag": tag,
+            }
         )
         settings = {"address": "127.0.0.1", "port": port}
         obj = {"tag": tag, "protocol": proto, "settings": settings}
-        key = s["users"]["user1"][proto]
+        key = s["users"]["user1"]["vless" if proto in v.REALITY else proto]
         if proto == "ss":
             obj["protocol"] = "shadowsocks"
             settings.update(method=v.METHOD, password=s["psk"] + ":" + key)
@@ -51,7 +72,26 @@ def exercise(s):
                     "certificates": [{"usage": "verify", "certificateFile": "/tmp/cert"}],
                 },
             }
-            if proto == "vless":
+            if proto in v.REALITY:
+                stream = {
+                    "security": "reality",
+                    "network": "raw",
+                    "realitySettings": {
+                        "fingerprint": "chrome",
+                        "serverName": s["target"],
+                        "publicKey": s["public"],
+                        "shortId": s["sid"],
+                    },
+                }
+                obj["protocol"] = "vless"
+            if proto == "hy2":
+                obj["protocol"] = "hysteria"
+                settings.update(version=2)
+                stream.update(network="hysteria", hysteriaSettings={"version": 2, "auth": key})
+                stream["tlsSettings"]["alpn"] = ["h3"]
+            elif proto == "vision":
+                settings.update(id=key, encryption="none", flow="xtls-rprx-vision")
+            elif proto in ("vless", "xreality"):
                 settings.update(id=key, encryption="none")
                 stream.update(network="xhttp", xhttpSettings={"path": s["path"]})
             else:
@@ -67,6 +107,9 @@ def exercise(s):
     try:
         time.sleep(0.5)
         assert client.poll() is None
+        v.udp_probe(40001)
+        # Real Hysteria 2 UDP datagram through Xray to the local stand-in.
+        v.udp_probe(10000 + list(v.profiles(s)).index(("hy2", 444, "warp")))
         for i, (proto, port, route) in enumerate(v.profiles(s)):
             print("Request", proto, route, flush=True)
             assert (

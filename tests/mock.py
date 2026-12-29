@@ -1,5 +1,11 @@
+import contextlib
+import io
 import json
+import socketserver
+import ssl
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -38,27 +44,51 @@ s = {
 v.add(s, 3)
 del s["users"]["user2"]
 v.add(s, 1)
+s["target"] = "test.example"
+v.BIN = Path("/x")
+v.prepare(s)
 assert list(s["users"]) == ["user1", "user3", "user4"]
-assert len(v.published(s)) == 9
-assert len(list(v.links(s, "user1"))) == 6
+assert len(v.published(s)) == 15
+assert len(list(v.links(s, "user1"))) == 12
 for link in v.links(s, "user1"):
     assert v.run("qrencode", "-t", "ANSIUTF8", capture=True, data=link)
+v.BIN = Path("/x")
+v.prepare(s)
 cfg = v.config(s)
-assert len(cfg["routing"]["rules"]) == 6
+assert len(cfg["routing"]["rules"]) == 12
 v.write(Path("/tmp/server.json"), json.dumps(cfg))
 v.run("/x", "run", "-test", "-config", "/tmp/server.json")
+s.update(warp_port=40001, warp_udp=True)
+cfg = v.config(s)
+assert len(cfg["routing"]["rules"]) == 6
 # Permit only the test endpoint on loopback in the isolated container.
 cfg["outbounds"][0]["settings"] = {"firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+v.write(Path("/tmp/server.json"), json.dumps(cfg))
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/tmp/cert", "/tmp/key")
+ctx.set_alpn_protocols(["h2", "http/1.1"])
+
+
+class Target(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        try:
+            with ctx.wrap_socket(self.request, server_side=True) as conn:
+                conn.recv(1024)
+        except OSError:
+            pass
+
+
+target = socketserver.ThreadingTCPServer(("127.0.0.1", 9443), Target)
+threading.Thread(target=target.serve_forever, daemon=True).start()
+for inbound in cfg["inbounds"]:
+    if "realitySettings" in inbound.get("streamSettings", {}):
+        inbound["streamSettings"]["realitySettings"]["target"] = "127.0.0.1:9443"
 v.write(Path("/tmp/server.json"), json.dumps(cfg))
 server = subprocess.Popen(["/x", "run", "-config", "/tmp/server.json"])
 try:
     time.sleep(1)
     assert server.poll() is None
-    for proto, port, route in v.profiles(s):
-        import socket
-
-        with socket.create_connection(("127.0.0.1", port), timeout=2):
-            pass
     import traffic
 
     traffic.exercise(s)
@@ -67,6 +97,7 @@ try:
         next(x for x in Path(f"/proc/{server.pid}/status").read_text().splitlines() if "VmRSS" in x),
     )
 finally:
+    target.shutdown()
     server.terminate()
     server.wait()
 v.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/tmp/test")
@@ -133,6 +164,21 @@ v.BIN = Path("/tmp/mock-xray")
 v.active = lambda unit: True
 v.proxy(s)
 assert v.STATE.stat().st_mode & 0o777 == 0o600
+
+
+def fleet_call(action, **fields):
+    sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps(dict(action=action, **fields)).encode()))
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        v.fleet(s)
+    return output.getvalue()
+
+
+report = json.loads(fleet_call("status"))
+assert report["users"] == list(s["users"]) and "private" not in report and "key" not in report
+assert "DONE" in fleet_call("add")
+assert "user5" in s["users"]
+assert "DONE" in fleet_call("revoke", user="user5")
+assert "user5" not in s["users"]
 v.remove(s, "ss")
 assert "ss" not in s["protocols"]
 v.remove(s, "proxy")

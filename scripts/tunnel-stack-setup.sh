@@ -288,7 +288,7 @@ render_templates() {
       ws_offset_location=$'\n'"$(read_snippet "$SNIPPET_DIR/nginx-ws-offset-location.conf")"$'\n'
     fi
 
-    local nginx_port="6443"
+    local nginx_port="2083"
 
     seed_nginx_site "$nginx_dir/www"
     render_template_file "$TEMPLATE_DIR/nginx/nginx.conf.template" \
@@ -407,7 +407,7 @@ WARP before reaching the internet — only the WebSocket path differs.
 
     if [[ "$render_cdn" =~ ^[Yy]$ ]]; then
       cdn_map_entry="$CDN_DOMAIN cdn;"
-      cdn_upstream="upstream cdn { server ${cdn_upstream_host}:6443; }"
+      cdn_upstream="upstream cdn { server ${cdn_upstream_host}:2083; }"
     fi
 
     render_template_file "$TEMPLATE_DIR/gateway/nginx.conf.template" \
@@ -635,8 +635,8 @@ configure_ufw_tunnel() {
 
   # 2053/tcp: gateway router (SNI routing + fallback)
   _open_port tcp 2053
-  # 6443/tcp: CDN proxy (Nginx HTTPS for VLESS+WS)
-  _open_port tcp 6443
+  # 2083/tcp: CDN proxy (Nginx HTTPS for VLESS+WS)
+  _open_port tcp 2083
   # 8443/tcp+udp: Hysteria2 WARP variant
   _open_port tcp 8443
   _open_port udp 8443
@@ -664,7 +664,7 @@ run_tunnel_stack_setup() {
     echo "Docker was not found. You can still render stack files, but run scripts/docker-portainer-setup.sh before launching them."
   fi
 
-  read -r -p "Open UFW ports for tunnel stack (2053, 6443, 8443, 8444, 20011, 30011)? (y/N): " DO_UFW_TUNNEL
+  read -r -p "Open UFW ports for tunnel stack (2053, 2083, 8443, 8444, 20011, 30011)? (y/N): " DO_UFW_TUNNEL
 
   if [[ "$DO_UFW_TUNNEL" =~ ^[Yy]$ ]]; then
     prompt_sudo

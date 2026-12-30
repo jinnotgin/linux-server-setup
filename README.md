@@ -79,7 +79,7 @@ See [`docs/portainer-backup.md`](docs/portainer-backup.md) for details on how th
 ## Template overview (`docker-templates/`)
 - The tunnel script renders one stack compose under `~/tunnel-stack/docker-compose.yml` with user ownership:
   - **tunnel-certbot**: `serversideup/certbot-dns-cloudflare` using Cloudflare DNS-01; certs live in `~/tunnel-stack/ssl` (mounted as `/etc/letsencrypt`), so port 80 is not needed.
-  - **cdn-proxy (Nginx)**: reverse proxy for the CDN domain using certs from `~/tunnel-stack/ssl` (mounted as `/certs`), proxies `/ws` to VLESS WS over `proxy_net`; listens on public port `6443`.
+  - **cdn-proxy (Nginx)**: reverse proxy for the CDN domain using certs from `~/tunnel-stack/ssl` (mounted as `/certs`), proxies `/ws` to VLESS WS over `proxy_net`; listens on public port `2083`.
   - **vless-cdn**: `ghcr.io/xtls/xray-core:latest` serving VLESS over WebSocket (TLS offloaded at `cdn-proxy`); multiple UUID clients supported.
   - **gateway-router**: Nginx stream router on public port `2053` SNI-routing to CDN (vless-cdn), Direct Vision, and XHTTP Reality; serves the Vision fallback site on 20002.
   - **vless-direct**: `ghcr.io/xtls/xray-core:latest` with VLESS Vision (XTLS) + VLESS XHTTP Reality, using the Direct domain cert from `/certs`.
@@ -91,7 +91,7 @@ After rendering, import `~/tunnel-stack/docker-compose.yml` into Portainer or ru
 ## Notes
 - SSH hardening disables password logins. Ensure you have SSH keys configured before running the script remotely.
 - The script backs up `/etc/ssh/sshd_config` before applying changes.
-- Certbot uses Cloudflare DNS-01 and does not bind port 80. The gateway binds public port `2053`, the CDN proxy binds public port `6443`, Hysteria2 WARP binds public port `8443` TCP/UDP, and Hysteria2 binds public port `8444` TCP/UDP.
+- Certbot uses Cloudflare DNS-01 and does not bind port 80. The gateway binds public port `2053`, the CDN proxy binds public port `2083`, Hysteria2 WARP binds public port `8443` TCP/UDP, and Hysteria2 binds public port `8444` TCP/UDP.
 - Keep the CDN domain behind Cloudflare only for VLESS+WS. The Direct domain must not sit behind a CDN for Vision/XHTTP Reality/Hysteria2 to work.
 - Before starting the Portainer stack, create the shared Docker network with `docker network create proxy_net` or create an equivalent external network in Portainer.
 - Hysteria2 uses a generated password; update it in `~/tunnel-stack/hysteria2/hysteria.yaml` if you want a custom value.

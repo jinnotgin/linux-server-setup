@@ -74,3 +74,32 @@ esac
     finally:
         app.terminate()
         app.wait()
+
+# Port claims are compared across reachable nodes by public IP and transport.
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("console", server)
+console = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(console)
+console.nodes = ["first", "second", "udp", "old", "broken"]
+
+
+def report(name):
+    result = {"name": name}
+    if name != "old":
+        result["network"] = {
+            "mode": "nat",
+            "public": "203.0.113.1",
+            "free": {},
+            "rows": [["proxy", "udp" if name == "udp" else "tcp", 35023, 443]],
+        }
+    if name == "broken":
+        del result["network"]["rows"]
+    return result
+
+
+console.status = report
+a, b, c, d, e = console.inventory()
+assert "second" in a["conflicts"][0] and "first" in b["conflicts"][0]
+assert not c["conflicts"] and not d["conflicts"] and "network" not in e
+print("Inventory PASS")

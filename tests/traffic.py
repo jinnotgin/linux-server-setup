@@ -11,6 +11,54 @@ from pathlib import Path
 import setup as v
 
 
+def forward(kind, public, local):
+    """Loopback port translation inside an isolated container."""
+    import select
+
+    if kind == "tcp":
+
+        class Pipe(socketserver.BaseRequestHandler):
+            def handle(self):
+                with socket.create_connection(("127.0.0.1", local)) as upstream:
+                    endpoints = [self.request, upstream]
+                    while True:
+                        sockets = select.select(endpoints, [], [], 12)[0]
+                        if not sockets:
+                            return
+                        for src in sockets:
+                            try:
+                                data = src.recv(65536)
+                                if not data:
+                                    return
+                                endpoints[1 - endpoints.index(src)].sendall(data)
+                            except OSError:
+                                return
+
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", public), Pipe)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    else:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", public))
+
+        def relay():
+            remote = ("127.0.0.1", local)
+            peers = {}
+            while True:
+                for src in select.select([sock, *peers.values()], [], [])[0]:
+                    if src == sock:
+                        data, client = sock.recvfrom(65535)
+                        if client not in peers:
+                            peers[client] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            peers[client].connect(remote)
+                        peers[client].send(data)
+                    else:
+                        client = next(c for c, u in peers.items() if u == src)
+                        sock.sendto(src.recv(65535), client)
+
+        threading.Thread(target=relay, daemon=True).start()
+
+
 class Endpoint(socketserver.StreamRequestHandler):
     def handle(self):
         label = b"direct"
@@ -43,6 +91,9 @@ class Endpoint(socketserver.StreamRequestHandler):
 
 
 def exercise(s):
+    for proto, (external, internal) in s["mapping"].items():
+        for kind in v.transports(proto):
+            forward(kind, external, internal)
     for port in [18080, 40001]:
         service = socketserver.ThreadingTCPServer(("127.0.0.1", port), Endpoint)
         threading.Thread(target=service.serve_forever, daemon=True).start()
@@ -58,9 +109,12 @@ def exercise(s):
                 "tag": tag,
             }
         )
-        settings = {"address": "127.0.0.1", "port": port}
+        settings = {"address": "127.0.0.1", "port": s["mapping"][proto][0]}
         obj = {"tag": tag, "protocol": proto, "settings": settings}
-        key = s["users"]["user1"]["vless" if proto in v.REALITY else proto]
+        user = s["users"]["user1"]
+        if route == "warp" and s.get("shared"):
+            user = user["warp"]
+        key = user["vless" if proto in v.REALITY else proto]
         if proto == "ss":
             obj["protocol"] = "shadowsocks"
             settings.update(method=v.METHOD, password=s["psk"] + ":" + key)
@@ -109,7 +163,7 @@ def exercise(s):
         assert client.poll() is None
         v.udp_probe(40001)
         # Real Hysteria 2 UDP datagram through Xray to the local stand-in.
-        v.udp_probe(10000 + list(v.profiles(s)).index(("hy2", 444, "warp")))
+        v.udp_probe(10000 + list(v.profiles(s)).index(("hy2", s["mapping"]["hy2"][1], "warp")))
         for i, (proto, port, route) in enumerate(v.profiles(s)):
             print("Request", proto, route, flush=True)
             assert (

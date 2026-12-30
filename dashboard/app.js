@@ -4,7 +4,9 @@ const escapeHTML = (value) =>
 const statusOf = (n) =>
   !n.online
     ? "Offline"
-    : Object.values(n.services).includes(false)
+    : Object.values(n.services).includes(false) ||
+        n.conflicts?.length ||
+        (n.network?.tail && !["Unmanaged","Running"].includes(n.network.tail))
       ? "Degraded"
       : "Healthy";
 const uptime = (s) =>
@@ -63,7 +65,7 @@ function render() {
         $("#filter").value === "All statuses",
     )
     .filter((n) =>
-      [n.name, n.ip, n.region]
+      [n.name, n.ip, n.region, n.network?.public, n.network?.mode]
         .join(" ")
         .toLowerCase()
         .includes($("#search").value.trim().toLowerCase()),
@@ -81,6 +83,14 @@ function render() {
         escapeHTML(n.ip) +
         "</small></td><td>" +
         badge(n) +
+        (n.conflicts?.length
+          ? "<small class=conflict>Port conflict</small>"
+          : "") +
+        "</td><td>" +
+        escapeHTML(n.network?.mode?.toUpperCase() || "—") +
+        "<small>" +
+        escapeHTML(n.network?.public || "") +
+        "</small>" +
         "</td>" +
         (n.online
           ? '<td><meter low="0" high="0.8" optimum="0.3" value="' +
@@ -124,6 +134,38 @@ async function load() {
     loading = $("#refresh").disabled = false;
   }
 }
+function networkDetails(n, row) {
+  const net = n.network;
+  if (!net)
+    return "<p>Network inventory unavailable. Update VPS Kit on this host.</p>";
+  return (
+    "<h3>Network · " +
+    escapeHTML(net.mode.toUpperCase()) +
+    "</h3>" +
+    row("Endpoint", net.public || "—") +
+    row("Tailnet", net.tail) + (net.tailSSH==null?"":row("Tailscale SSH",net.tailSSH?"Enabled":"Disabled")) +
+    row("Global IPv6 address", net.ipv6 ? "Present" : "None") +
+    row(
+      "UDP forwarding",
+      net.udp == null ? "Unverified" : net.udp ? "Configured" : "None",
+    ) +
+    (n.conflicts || [])
+      .map((x) => '<p class="conflict">' + escapeHTML(x) + "</p>")
+      .join("") +
+    "<h3>Public → local ports</h3>" +
+    net.rows
+      .map(([service, kind, external, internal]) =>
+        row(service + " · " + kind.toUpperCase(), external + " → " + internal),
+      )
+      .join("") +
+    Object.entries(net.free)
+      .map(([kind, ports]) =>
+        row("Free " + kind.toUpperCase(), ports.join(", ") || "None"),
+      )
+      .join("") +
+    "<small>Configured mappings only. Provider forwarding is not verified.</small>"
+  );
+}
 function details() {
   const n = nodes.find((x) => x.name === selected);
   $("#name").textContent = n.name;
@@ -139,6 +181,7 @@ function details() {
       ? "<p>SSH unavailable. Check the node, host key and tailnet access.</p>"
       : row("Load · 1 min", n.load) +
         row("WARP", n.warp) +
+        networkDetails(n, row) +
         row("Protocols", n.protocols.join(", ") || "None") +
         Object.entries(n.services)
           .map(([service, up]) => row(service, up ? "Running" : "Inactive"))

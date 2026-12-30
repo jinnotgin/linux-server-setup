@@ -58,9 +58,64 @@ cfg = v.config(s)
 assert len(cfg["routing"]["rules"]) == 12
 v.write(Path("/tmp/server.json"), json.dumps(cfg))
 v.run("/x", "run", "-test", "-config", "/tmp/server.json")
-s.update(warp_port=40001, warp_udp=True)
+s.update(
+    warp_port=40001,
+    warp_udp=True,
+    shared=True,
+    network=dict(
+        mode="nat",
+        public_ip="203.0.113.8",
+        ssh_external=35022,
+        tcp="35023-35027:21000",
+        udp="35023-35024:21000",
+    ),
+)
+s["mapping"] = v.allocate(s)
+v.prepare(s)
+assert len(v.published(s)) == 8
+assert len(v.config(s)["inbounds"]) == 6
+from urllib.parse import urlsplit
+
+for link, (proto, local, route) in zip(v.links(s, "user1"), v.profiles(s)):
+    uri = urlsplit(link)
+    assert uri.port == s["mapping"][proto][0] and uri.port != local
+    assert uri.hostname == s["host"]
+    assert uri.username and uri.fragment.endswith(route)
+    assert v.run("qrencode", "-t", "ANSIUTF8", capture=True, data=link)
+tiny = {
+    **s,
+    "mapping": {},
+    "protocols": ["vision", "hy2"],
+    "network": {**s["network"], "tcp": "35023:2200", "udp": "35023:2200"},
+}
+tiny["mapping"] = v.allocate(tiny)
+assert tiny["mapping"] == {"vision": [35023, 2200], "hy2": [35023, 2200]}
+assert v.published(tiny) == {"22/tcp", "2200/tcp", "2200/udp"}
+for override in (
+    {"udp": ""},
+    {"tcp": "35022:2222"},
+    {"tcp": "35023:22"},
+    {"tcp": "35023:2200,35024:2200"},
+):
+    try:
+        v.allocate({**tiny, "network": {**tiny["network"], **override}})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(override)
+bigger = {
+    **tiny,
+    "protocols": ["vision", "hy2", "ss"],
+    "network": {**tiny["network"], "tcp": "35023-35024:2200", "udp": "35023-35024:2200"},
+}
+assert v.allocate(bigger)["ss"] == [35024, 2201]
+assert v.network_report(bigger)["free"]["tcp"] == ["35024→2201"]
+assert all(
+    r.get("network") != "udp" or r["outboundTag"] == "reject"
+    for r in v.config({**s, "warp_udp": False})["routing"]["rules"]
+)
 cfg = v.config(s)
-assert len(cfg["routing"]["rules"]) == 6
+assert len(cfg["routing"]["rules"]) == 3
 # Permit only the test endpoint on loopback in the isolated container.
 cfg["outbounds"][0]["settings"] = {"firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
 v.write(Path("/tmp/server.json"), json.dumps(cfg))
@@ -111,11 +166,55 @@ def fake(*args, **kwargs):
     if args[0] == "systemctl":
         return
     if args[0] == "ss":
-        return ":2222 sshd"
+        return f":{s['ssh']} sshd"
     return real_run(*args, **kwargs)
 
 
 v.run = fake
+s["ssh"] = 22
+v.ssh(s)
+v.ssh(s, True)
+assert "22/tcp" in v.published(s) and "port 22" in v.out("sshd", "-T").splitlines()
+assert "passwordauthentication no" in v.out("sshd", "-T")
+
+
+def await_listener(port):
+    for _ in range(100):
+        if any(
+            line.split()[1].endswith(f":{port:04X}") and line.split()[3] == "0A"
+            for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
+        ):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"sshd unavailable on {port}")
+
+
+nat_sshd = subprocess.Popen(["/usr/sbin/sshd", "-D"])
+try:
+    traffic.forward("tcp", 35022, 22)
+    await_listener(22)
+    assert (
+        v.out(
+            "ssh",
+            "-p",
+            "35022",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-i",
+            "/tmp/test",
+            "demo@127.0.0.1",
+            "id",
+            "-un",
+        )
+        == "demo"
+    )
+finally:
+    nat_sshd.terminate()
+    nat_sshd.wait()
+s.pop("network")
+s["mapping"] = {}
 s["ssh"] = 2222
 v.ssh(s)
 assert "port 22\n" in v.out("sshd", "-T")
@@ -124,6 +223,7 @@ assert "22/tcp" not in v.published(s)
 assert "port 22\n" not in v.out("sshd", "-T")
 # Real key authentication against the finalized sshd in this network namespace.
 v.run("/usr/sbin/sshd")
+await_listener(2222)
 assert (
     v.out(
         "ssh",

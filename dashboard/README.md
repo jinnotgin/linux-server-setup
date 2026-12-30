@@ -13,7 +13,7 @@ openssl rand -hex 24 > dashboard.pass
 cat fleet-key.pub
 ```
 
-Create `fleet.json` in that directory. Use Tailscale IPv4 addresses, a non-22 OpenSSH port and unique names. Tailscale SSH can intercept port 22. Restrict tailnet access to the controller and trusted administrators.
+Create `fleet.json` in that directory. Use Tailscale IPv4 addresses, the **internal** OpenSSH port and unique names. For example, provider port 35022 forwarded to internal 22 means inventory port 22. Keep Tailscale connected and set `tailscale_ssh` false on these nodes. Tailscale SSH would otherwise intercept the forced OpenSSH key. If Tailscale SSH is enabled, choose a separate OpenSSH listener. Restrict tailnet access to the controller and trusted administrators.
 
 ```json
 {
@@ -57,5 +57,7 @@ ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 controller@controller-tailnet-name
 ```
 
 Open http://127.0.0.1:8765 and sign in as `admin` with the password from `dashboard.pass`. Use a private browser session and close it to clear cached Basic credentials. This is a single-operator console. Keep the password, inventory and key outside the repository. The controller logs change requests and completions to stderr. No database or metrics history is required.
+
+Search by shared public IP or network mode. Open **Manage** to see public and local mappings, unallocated forwards, IPv6 address presence, configured UDP, and tailnet state. Conflicts compare public endpoint, transport and port among reporting nodes. TCP and UDP may reuse a number. A shared IP alone is not an error. Missing nodes, DNS aliases and actual provider forwarding are outside this check. Update older nodes for mapping data. Edit allocations locally through VPS Kit to keep SSH and firewall changes outside dashboard privileges.
 
 The dashboard refreshes every minute while open. Offline means SSH or the command failed, which can also indicate a key mismatch, lock contention or a timeout. Degraded means a managed systemd unit isn't active. The WARP field is configuration, not an egress test. Use the host's timed checks and an external receiver for unattended alerts. Proxy changes interrupt sessions. Confirm state after a timeout before repeating a change. Run `sudo vps-kit qr userN` on the corresponding VPS to obtain profiles.

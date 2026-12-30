@@ -323,3 +323,29 @@ dialog h3 {
     max-width: 120px;
   }
 }
+.conflict {
+  color: #ac4018;
+  font-weight: 600;
+}
+dialog .line b {
+  overflow-wrap: anywhere;
+  max-width: 62%;
+}
+dialog .heading {
+  position: sticky;
+  top: -24px;
+  background: white;
+  padding: 8px 0;
+  z-index: 1;
+}
+@media (max-width: 1050px) {
+  td,
+  th {
+    padding: 12px;
+  }
+  td:last-child {
+    position: sticky;
+    right: 0;
+    background: white;
+  }
+}

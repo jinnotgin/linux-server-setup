@@ -5,6 +5,7 @@ import argparse
 import base64
 import fcntl
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -95,21 +96,138 @@ def swap():
         f.write(f"\n{SWAP} none swap sw 0 0 # vps-kit\n")
 
 
+def pool(spec):
+    """Expand public:local and publicStart-publicEnd:localStart entries."""
+    ports = {}
+    for item in spec.split(",") if spec else []:
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?(?::(\d+))?", item.strip())
+        require(m, "Expected 35023-35027:2000 or 35023:2000")
+        start = int(m[1])
+        end = int(m[2] or start)
+        local = int(m[3] or start)
+        require(
+            1 <= start <= end <= 65535
+            and 1 <= local <= 65535 - end + start
+            and len(ports) + end - start < 1024,
+            "Invalid port range (maximum 1024)",
+        )
+        for public in range(start, end + 1):
+            require(public not in ports and local not in ports.values(), "Overlapping port mappings")
+            ports[public] = local
+            local += 1
+    return ports
+
+
+def transports(proto):
+    return ("tcp", "udp") if proto == "ss" else ("udp",) if proto == "hy2" else ("tcp",)
+
+
+def nat(s):
+    return s.get("network", {}).get("mode") == "nat"
+
+
+def relay(s):
+    return s.get("network", {}).get("relay", 0 if nat(s) else 40000) if s.get("tailscale") else 0
+
+
+def reserved(s):
+    return {
+        "tcp": {
+            22,
+            s.get("ssh", s.get("network", {}).get("ssh_internal", 22)),
+            s.get("warp_port", 40001),
+        },
+        "udp": {relay(s), 41641},
+    }
+
+
+def allocate(s):
+    net = s.get("network", {})
+    require(
+        net.get("mode", "dedicated") in ("dedicated", "nat", "ipv6", "dual", "tailscale"),
+        "Invalid network mode",
+    )
+    require(
+        not set(net) - {"mode", "tcp", "udp", "ssh_external", "ssh_internal", "relay", "public_ip"},
+        "Unknown network option",
+    )
+    require(
+        nat(s) or not set(net).intersection({"tcp", "udp", "ssh_external", "ssh_internal"}),
+        "Forwarded ports require NAT mode",
+    )
+    ssh = s.get("ssh", net.get("ssh_internal", 22))
+    external = net.get("ssh_external", ssh)
+    for port in (ssh, external):
+        require(type(port) is int and 1 <= port <= 65535, "Invalid SSH mapping")
+    require(net.get("ssh_internal", ssh) == ssh, "SSH mapping must match current listener")
+    if "public_ip" in net:
+        ipaddress.ip_address(net["public_ip"])
+    if net.get("mode") == "ipv6" and s["protocols"]:
+        require(not ipaddress.IPv6Address(s["host"]).is_unspecified, "Use a specific local IPv6 address")
+    if net.get("mode") == "tailscale" and s["protocols"]:
+        require(
+            ipaddress.ip_address(s["host"]) in ipaddress.ip_network("100.64.0.0/10"),
+            "Use the node's Tailscale IPv4",
+        )
+    pools = {t: pool(net.get(t, "")) for t in ("tcp", "udp")}
+    if nat(s):
+        require(
+            external not in pools["tcp"] and ssh not in pools["tcp"].values(),
+            "Exclude SSH from proxy pools",
+        )
+    r = relay(s)
+    require(type(r) is int and 0 <= r <= 65535, "Invalid relay port")
+    if r and nat(s):
+        require(pools["udp"].get(r) == r, "Relay needs a same-number UDP forward")
+    require(r != 41641, "Relay conflicts with Tailscale UDP")
+    blocked = reserved(s)
+    if not nat(s):
+        for proto, port, _ in profiles({**s, "mapping": {}}):
+            require(
+                all(port not in blocked[t] for t in transports(proto)),
+                "Listener conflicts with reserved port",
+            )
+        return {}
+    result = {}
+
+    def candidates(proto):
+        kinds = transports(proto)
+        return [
+            (a, b)
+            for a, b in pools[kinds[0]].items()
+            if all(pools[t].get(a) == b and b not in blocked[t] for t in kinds)
+        ]
+
+    # Reserve paired TCP/UDP slots before single-transport protocols.
+    ordered = sorted(s["protocols"], key=lambda p: (p != "ss", p not in s.get("mapping", {})))
+    for proto in ordered:
+        options = candidates(proto)
+        require(options, f"No available {'/'.join(transports(proto))} mapping for {proto}")
+        old = tuple(s.get("mapping", {}).get(proto, []))
+        occupied = [
+            tuple(pair)
+            for key, pair in s.get("mapping", {}).items()
+            if key in ordered and key != proto and set(transports(key)).intersection(transports(proto))
+        ]
+        public, local = old if old in options else min(options, key=occupied.count)
+        result[proto] = [public, local]
+        for t in transports(proto):
+            blocked[t].add(local)
+    return result
+
+
 def published(s):
-    ports = set()
-    if s.get("ssh"):
-        ports.add(str(s["ssh"]) + "/tcp")
-    if not s.get("locked"):
+    net = s.get("network", {})
+    ports = {f"{s.get('ssh', net.get('ssh_internal', 22))}/tcp"}
+    if not nat(s) and not s.get("locked"):
         ports.add("22/tcp")
-    if s.get("tailscale"):
-        ports.update(["40000/udp", "41641/udp"])
-    for proto in s.get("protocols", []):
-        for offset in [0, 1] if s.get("warp") else [0]:
-            port = str(PORTS[proto] + offset)
-            if proto != "hy2":
-                ports.add(port + "/tcp")
-            if proto in ("ss", "hy2"):
-                ports.add(port + "/udp")
+    if s.get("tailscale") and not nat(s):
+        ports.add("41641/udp")
+    if relay(s):
+        ports.add(f"{relay(s)}/udp")
+    if net.get("mode") != "tailscale":
+        for proto, port, _ in profiles(s):
+            ports.update(f"{port}/{t}" for t in transports(proto))
     return ports
 
 
@@ -155,9 +273,11 @@ def ssh(s, lock=False):
     port = s["ssh"]
     old = SSH.read_text() if SSH.exists() else None
     settings = f"Port {port}\nPubkeyAuthentication yes\n"
+    if nat(s):
+        settings = "PubkeyAuthentication yes\n"
     if lock:
         settings += "PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
-    else:
+    elif not nat(s):
         settings += "Port 22\n"
     sock = active("ssh.socket")
 
@@ -178,13 +298,14 @@ def ssh(s, lock=False):
         if lock:
             require(
                 all(x in effective for x in settings.lower().splitlines())
-                and "port 22" not in effective,
+                and (nat(s) or "port 22" not in effective),
                 "Conflicting sshd settings",
             )
         restart()
         listeners = out("ss", "-Hlnpt")
         require(
-            f":{port} " in listeners and (not lock or ":22 " not in listeners), "Check SSH listeners"
+            f":{port} " in listeners and (nat(s) or not lock or ":22 " not in listeners),
+            "Check SSH listeners",
         )
     except Exception:
         if old is None:
@@ -238,12 +359,20 @@ def add(s, count):
 def profiles(s):
     for proto in s["protocols"]:
         for warp in range(1 + int(s.get("warp", False))):
-            yield proto, PORTS[proto] + warp, "warp" if warp else "direct"
+            local = s.get("mapping", {}).get(proto, [0, PORTS[proto]])[1]
+            yield proto, local + (0 if s.get("shared") else warp), "warp" if warp else "direct"
 
 
 def prepare(s):
     for user in s["users"].values():
         user.setdefault("hy2", secrets.token_urlsafe(24))
+        if s.get("shared") and s.get("warp") and "warp" not in user:
+            user["warp"] = dict(
+                vless=str(uuid.uuid4()),
+                hy2=secrets.token_urlsafe(24),
+                ss=psk(),
+                trojan=secrets.token_hex(24),
+            )
     if REALITY.intersection(s["protocols"]) and "private" not in s:
         pair = out(BIN, "x25519").splitlines()
         s.update(private=pair[0].split(": ")[1], public=pair[1].split(": ")[1], sid=secrets.token_hex(8))
@@ -263,22 +392,31 @@ def config(s):
         if not s.get("warp_udp"):
             outs.append({"protocol": "blackhole", "tag": "reject"})
     for proto, port, route in profiles(s):
+        if s.get("shared") and route == "warp":
+            continue
         tag = proto + "-" + route
         protocol = {"ss": "shadowsocks", "hy2": "hysteria", "trojan": "trojan"}.get(proto, "vless")
         clients = []
-        for name, user in s["users"].items():
-            client = {"email": name + "@vps.local"}
-            if protocol == "vless":
-                client.update(id=user["vless"])
-                if proto == "vision":
-                    client.update(flow="xtls-rprx-vision")
-            elif proto == "hy2":
-                client.update(auth=user[proto])
-            else:
-                client.update(password=user[proto])
-            clients.append(client)
+        for name, account in s["users"].items():
+            for suffix, user in (
+                [("direct", account), ("warp", account["warp"])]
+                if s.get("shared") and s.get("warp")
+                else [(route, account)]
+            ):
+                client = {"email": name + "-" + suffix + "@vps.local"}
+                if protocol == "vless":
+                    client.update(id=user["vless"])
+                    if proto == "vision":
+                        client.update(flow="xtls-rprx-vision")
+                elif proto == "hy2":
+                    client.update(auth=user[proto])
+                else:
+                    client.update(password=user[proto])
+                clients.append(client)
         settings = {"clients": clients}
         obj = {"tag": tag, "port": port, "protocol": protocol, "settings": settings}
+        if s.get("network", {}).get("mode") in ("ipv6", "tailscale"):
+            obj["listen"] = s["host"]
         if protocol == "vless":
             settings["decryption"] = "none"
         if proto == "ss":
@@ -315,6 +453,15 @@ def config(s):
                     {"type": "field", "inboundTag": [tag], "network": "udp", "outboundTag": "reject"}
                 )
             rules.append({"type": "field", "inboundTag": [tag], "outboundTag": "warp"})
+    if s.get("shared") and s.get("warp"):
+        for route in ("warp", "direct"):
+            match = {"type": "field", "user": [name + "-" + route + "@vps.local" for name in s["users"]]}
+            if route == "warp" and not s.get("warp_udp"):
+                rules.append(dict(match, network="udp", outboundTag="reject"))
+            rules.append(dict(match, outboundTag=route))
+        if s.get("warp_udp"):
+            outs.append({"protocol": "blackhole", "tag": "reject"})
+        rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "reject"})
     return {
         "log": {"loglevel": "warning"},
         "inbounds": inbounds,
@@ -326,8 +473,14 @@ def config(s):
 def links(s, name):
     from urllib.parse import quote, urlencode
 
-    user = s["users"][name]
+    host = s["host"]
+    if ":" in host:
+        host = "[" + host + "]"
     for proto, port, route in profiles(s):
+        port = s.get("mapping", {}).get(proto, [port])[0]
+        user = s["users"][name]
+        if s.get("shared") and route == "warp":
+            user = user["warp"]
         scheme = {"vision": "vless", "xreality": "vless", "hy2": "hysteria2"}.get(proto, proto)
         auth = user["vless" if proto in REALITY else proto]
         params = {"sni": s["host"]}
@@ -347,7 +500,7 @@ def links(s, name):
         if scheme == "vless":
             params.update(encryption="none")
         query = "?" + urlencode(params) if params else ""
-        yield f"{scheme}://{auth}@{s['host']}:{port}{query}#{name}-{proto}-{route}"
+        yield f"{scheme}://{auth}@{host}:{port}{query}#{name}-{proto}-{route}"
 
 
 def unit(name, body):
@@ -356,6 +509,7 @@ def unit(name, body):
 
 
 def proxy(s):
+    s["mapping"] = allocate(s)
     prepare(s)
     path = ROOT / "xray.json"
     candidate = ROOT / "candidate.json"
@@ -514,7 +668,9 @@ def check(s):
         udp_probe(s["warp_port"])
     listeners = out("ss", "-Hlnptu")
     for proto, port, _ in profiles(s):
-        if not re.search(rf":{port} .*vps-xray", listeners):
+        if not all(
+            re.search(rf"^{t}\s.*:{port} .*vps-xray", listeners, re.MULTILINE) for t in transports(proto)
+        ):
             issues.append(proto + str(port))
     if issues:
         raise ValueError("Unhealthy: " + ", ".join(issues))
@@ -589,6 +745,7 @@ def remove(s, what):
         require(s.get("tailscale"), "Tailscale not managed")
         run("tailscale", "set", "--ssh=false", "--relay-server-port=")
         s.pop("tailscale")
+        s.pop("tailscale_ssh", None)
     elif what in PORTS and len(s["protocols"]) > 1:
         s["protocols"].remove(what)
         proxy(s)
@@ -619,6 +776,7 @@ def remove(s, what):
         ]:
             s.pop(key, None)
         s["protocols"] = []
+        s["mapping"] = {}
     save(s)
     run("systemctl", "daemon-reload")
     firewall(s)
@@ -631,24 +789,65 @@ def yes(question, default=False):
 
 def prompt(s):
     c = {"update": yes("Upgrade installed packages?", True), "swap": yes("Add swap if missing?", True)}
+    net = s.get("network", {})
+    if (not net and not s["protocols"]) or yes("Edit network settings?"):
+        mode = (
+            input("Network: dedicated / nat / ipv6 / dual / tailscale [dedicated]: ").strip()
+            or "dedicated"
+        )
+        net = {"mode": mode}
+        if mode == "nat":
+            net.update(
+                public_ip=input("Shared public IP: ").strip(),
+                ssh_external=int(input("External SSH port: ")),
+                ssh_internal=int(input("Existing internal SSH port [22]: ") or 22),
+            )
+            print(
+                "Exclude SSH. Enter comma-separated forwards e.g. 35023-35027:2000 or 35023. Blank = none."
+            )
+            net.update(tcp=input("TCP: "), udp=input("UDP: "))
+        c["network"] = net
     if not s.get("ssh") and yes("Create sudo admin and stage key-only SSH?", True):
         c.update(
             admin=input("New admin name: ").strip(),
             public_key=input("SSH public key: "),
-            ssh=int(input("New SSH port [2222]: ") or 2222),
+            ssh=net.get("ssh_internal", 22)
+            if net.get("mode") == "nat"
+            else int(input("New SSH port [2222]: ") or 2222),
         )
     if not s.get("firewall"):
         c["firewall"] = yes("Enable UFW with inbound deny on this fresh server?", True)
     if not s.get("tailscale"):
-        c["tailscale"] = yes("Enable Tailscale SSH and peer relay?")
+        c["tailscale"] = yes("Enable Tailscale?")
+    if s.get("tailscale") or c.get("tailscale"):
+        c["tailscale_ssh"] = yes(
+            "Use Tailscale SSH on port 22? Choose no for dashboard OpenSSH on 22.",
+            s.get("tailscale_ssh", net.get("mode") != "nat" or net.get("ssh_internal", 22) != 22),
+        )
+    if (s.get("tailscale") or c.get("tailscale")) and ("network" in c or c.get("tailscale")):
+        net = dict(net)
+        net["relay"] = (
+            int(input("UDP relay port [40000]: ") or 40000)
+            if yes("Host a Tailscale peer relay?", net.get("mode") != "nat")
+            else 0
+        )
+        c["network"] = net
     if yes("Configure proxy services?"):
         ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
         default = " ".join(s["protocols"]) or ("vision hy2" if ram >= 384 else "vision")
+        if net.get("mode") == "nat" and not s["protocols"]:
+            default = "vision" if net.get("tcp") else ""
+            if net.get("udp") and (ram >= 384 or not default):
+                default = (default + " hy2").strip()
         print(f"{ram} MiB RAM. Below 384 MiB, start with Vision alone and measure before adding WARP.")
         c["protocols"] = (
             input(f"Protocols: vision hy2 xreality vless ss trojan [{default}]: ") or default
         ).split()
-        c["host"] = input("Public hostname or IPv4: ").strip()
+        if s["protocols"] and not s.get("shared"):
+            c["shared"] = yes(
+                "Migrate to shared listeners? This rotates existing credentials. Reimport all profiles."
+            )
+        c["host"] = input("Proxy hostname or IP (tailnet IPv4 for tailscale mode): ").strip()
         if REALITY.intersection(c["protocols"]):
             c["target"] = input("REALITY TLS 1.3 target hostname: ").strip()
         if TLS.intersection(c["protocols"]):
@@ -669,13 +868,14 @@ def prompt(s):
 
 
 def apply(s, c, distro, codename):
-    flags = {"swap", "update", "tailscale", "warp", "monitor", "firewall"}
+    flags = {"tailscale_ssh", "shared", "swap", "update", "tailscale", "warp", "monitor", "firewall"}
     require(
         not set(c)
         - flags
         - {
             "target",
             "warp_port",
+            "network",
             "tailscale_key_file",
             "protocols",
             "admin",
@@ -691,6 +891,27 @@ def apply(s, c, distro, codename):
         "Unknown config field",
     )
     require(all(type(c.get(k, False)) is bool for k in flags), "Expected boolean option")
+    net = c.get("network", s.get("network", {}))
+    require(isinstance(net, dict), "Expected network object")
+    mapped = net.get("mode") == "nat"
+    if mapped:
+        require(net.get("public_ip"), "Specify shared public IP")
+        require("ssh_external" in net, "Specify external SSH port")
+        internal = net.get("ssh_internal", 22)
+        require(c.get("ssh", internal) == internal, "Keep provider SSH port")
+        require(
+            type(internal) is int
+            and f"port {internal}" in out("sshd", "-T").splitlines()
+            and re.search(rf":{internal} .*\b(sshd|systemd)\b", out("ss", "-Hlnpt")),
+            "Expected mapped SSH listener",
+        )
+    if nat(s) and not mapped:
+        require(
+            s.get("ssh") or s["network"].get("ssh_internal", 22) == 22,
+            "Verify and migrate nonstandard SSH manually before leaving NAT mode",
+        )
+    if s["protocols"] and net != s.get("network", {}):
+        require("protocols" in c, "Reselect protocols when changing network")
     if "ssh" in c and s.get("ssh"):
         require(
             c["ssh"] == s["ssh"] and c.get("admin") == s["admin"],
@@ -699,18 +920,18 @@ def apply(s, c, distro, codename):
         c = {k: val for k, val in c.items() if k != "ssh"}
     if "ssh" in c:
         port = c["ssh"]
-        require(
-            not s.get("ssh")
-            and type(port) is int
-            and 1024 <= port <= 65535
-            and port not in {10443, 10444, 11443, 11444, 8388, 8389, 8443, 8444, 40001},
-            "Choose an unused SSH port",
-        )
-        require(not out("ss", "-Hlnt", "sport", "=", str(port)), "SSH port busy")
+        if not mapped:
+            require(
+                type(port) is int and 1024 <= port <= 65535 and port != 40001,
+                "Choose an unused SSH port",
+            )
+            require(not out("ss", "-Hlnt", "sport", "=", str(port)), "SSH port busy")
         require("admin" in c and "public_key" in c, "SSH requires admin and public_key")
-        require(":22 " in out("ss", "-Hlnpt"), "Expected SSH on 22 before staging")
+        require(mapped or ":22 " in out("ss", "-Hlnpt"), "Expected SSH on 22 before staging")
     if c.get("firewall") and not s.get("ssh"):
-        require(":22 " in out("ss", "-Hlnpt"), "Expected standard SSH port before enabling UFW")
+        require(
+            mapped or ":22 " in out("ss", "-Hlnpt"), "Expected standard SSH port before enabling UFW"
+        )
     if c.get("heartbeat"):
         require(re.fullmatch(r"https://[a-zA-Z0-9./_?=&:%+-]+", c["heartbeat"]), "Invalid heartbeat")
     if "protocols" in c:
@@ -719,7 +940,10 @@ def apply(s, c, distro, codename):
             isinstance(p, list) and p and len(set(p)) == len(p) and set(p) <= PORTS.keys(),
             "Invalid protocols",
         )
-        require(re.fullmatch(r"[A-Za-z0-9.-]+", c["host"]), "Expected DNS hostname")
+        if ":" in c["host"]:
+            ipaddress.IPv6Address(c["host"])
+        else:
+            require(re.fullmatch(r"[A-Za-z0-9.-]+", c["host"]), "Expected DNS hostname")
         if REALITY.intersection(p):
             require(
                 re.fullmatch(r"[A-Za-z0-9.-]+", c.get("target", "")) and c["target"] != c["host"],
@@ -744,11 +968,33 @@ def apply(s, c, distro, codename):
                 f"Warning: {ram} MiB RAM. Measure memory under load before enabling multiple services.",
                 file=sys.stderr,
             )
-        require(
-            s.get("ssh")
-            not in {PORTS[x] + i for x in c["protocols"] for i in range(1 + int(c.get("warp", False)))},
-            "Proxy conflicts with SSH",
-        )
+    shared = c.get("shared", s.get("shared", not s["protocols"]))
+    require(not (s.get("shared") and not shared), "Cannot downgrade shared credentials")
+    require(
+        not (mapped and c.get("protocols", s["protocols"]) and not shared),
+        "NAT requires shared listeners",
+    )
+    require("shared" not in c or "protocols" in c, "Reselect protocols for migration")
+    planned = {
+        **s,
+        **c,
+        "network": net,
+        "shared": shared,
+        "tailscale": s.get("tailscale") or c.get("tailscale"),
+    }
+    if c.get("protocols"):
+        planned.update(warp=c.get("warp", False), warp_port=c.get("warp_port", 40001))
+    mapping = allocate(planned)
+    if not s["protocols"]:
+        s["network"] = net
+    elif (
+        mapped
+        and s.get("network", {}).get("ssh_internal", 22) != net.get("ssh_internal", 22)
+        and not s.get("ssh")
+    ):
+        require("ssh" in c, "Configure SSH tracking before changing internal SSH on an active proxy")
+    if mapping:
+        print("Public → local ports:", mapping)
     if c.get("swap", True):
         swap()
     run("apt-get", "update")
@@ -762,13 +1008,15 @@ def apply(s, c, distro, codename):
         apt("openssh-server", "sudo")
         admin(c)
         s.update(ssh=c["ssh"], admin=c["admin"])
-        firewall(s)
-        ssh(s)
+        staged = {**s, "network": net}
+        firewall(staged)
+        ssh(staged)
+        s["locked"] = False
         print(
-            f"Keep this session open. Test ssh -p {s['ssh']} {s['admin']}@HOST then run finalize-ssh with sudo."
+            f"Keep this session open. Test ssh -p {net.get('ssh_external', s['ssh'])} {s['admin']}@HOST then run finalize-ssh with sudo."
         )
     save(s)
-    firewall(s)
+    firewall({**s, "network": net})
     if c.get("tailscale"):
         if not shutil.which("tailscale"):
             vendor("tailscale", distro, codename)
@@ -786,10 +1034,9 @@ def apply(s, c, distro, codename):
                 )
                 extra.append("--auth-key=file:" + str(auth))
             run("tailscale", "up", *extra)
-        run("tailscale", "set", "--ssh=true", "--relay-server-port=40000")
+
         s["tailscale"] = True
         save(s)
-        firewall(s)
     if c.get("protocols"):
         apt("qrencode")
         install_core()
@@ -802,6 +1049,16 @@ def apply(s, c, distro, codename):
         if not s["protocols"]:
             s.update(psk=psk(), path="/" + secrets.token_hex(12))
             add(s, c.get("count", 1))
+        if shared and s["protocols"] and not s.get("shared"):
+            for user in s["users"].values():
+                user.update(
+                    vless=str(uuid.uuid4()),
+                    trojan=secrets.token_hex(24),
+                    hy2=secrets.token_urlsafe(24),
+                    ss=psk(),
+                )
+            print("Migrated credentials. Reimport every profile after success.")
+        s.update(network=net, shared=shared, mapping=mapping)
         s.update(protocols=c["protocols"], host=c["host"], warp=c.get("warp", False))
         if REALITY.intersection(s["protocols"]):
             s.update(target=c["target"])
@@ -809,10 +1066,74 @@ def apply(s, c, distro, codename):
             s.update(cert=c["cert"], key=c["key"])
         proxy(s)
         firewall(s)
+    if s.get("tailscale") and (c.get("tailscale") or "network" in c or "tailscale_ssh" in c):
+        ts_ssh = c.get(
+            "tailscale_ssh", s.get("tailscale_ssh", not mapped or net.get("ssh_internal", 22) != 22)
+        )
+        run(
+            "tailscale",
+            "set",
+            "--ssh=" + str(ts_ssh).lower(),
+            "--relay-server-port=" + str(relay(s) or ""),
+        )
+        s["tailscale_ssh"] = ts_ssh
+        firewall(s)
+    if s.get("monitor"):
+        write(ROOT / "check.py", Path(__file__).read_text())
     if c.get("monitor"):
         monitor()
         s.update(monitor=True, heartbeat=c.get("heartbeat", ""))
     save(s)
+
+
+def network_report(s):
+    net = s.get("network", {})
+    internal = s.get("ssh", net.get("ssh_internal", 22))
+    rows = [["ssh", "tcp", net.get("ssh_external", internal), internal]]
+    if relay(s):
+        rows.append(["relay", "udp", relay(s), relay(s)])
+    for proto, port, route in profiles(s):
+        if route == "warp" and s.get("shared"):
+            continue
+        for t in transports(proto):
+            rows.append(
+                [
+                    proto if route == "direct" else proto + " WARP",
+                    t,
+                    s.get("mapping", {}).get(proto, [port])[0],
+                    port,
+                ]
+            )
+    free = {}
+    if nat(s):
+        for t in ("tcp", "udp"):
+            free[t] = [
+                f"{a}→{b}"
+                for a, b in pool(net.get(t, "")).items()
+                if b not in reserved(s)[t]
+                and not any(k == t and (a == x or b == y) for _, k, x, y in rows)
+            ]
+    tail = "Unmanaged"
+    if s.get("tailscale"):
+        try:
+            tail = json.loads(out("tailscale", "status", "--json"))["BackendState"]
+        except (ValueError, KeyError, OSError, subprocess.CalledProcessError):
+            tail = "Unavailable"
+    return dict(
+        mode=net.get("mode", "dedicated"),
+        public=net.get("public_ip", s.get("host", "")),
+        rows=rows,
+        free=free,
+        tail=tail,
+        tailSSH=s.get("tailscale_ssh", True) if s.get("tailscale") else None,
+        udp=bool(net.get("udp")) if nat(s) else None,
+        ipv6=any(
+            ipaddress.ip_address(int(line.split()[0], 16)).is_global
+            for line in Path("/proc/net/if_inet6").read_text().splitlines()
+        )
+        if Path("/proc/net/if_inet6").exists()
+        else False,
+    )
 
 
 def fleet(s):
@@ -854,6 +1175,7 @@ def fleet(s):
                 disk=round(100 * disk.used / disk.total),
                 load=os.getloadavg()[0],
                 services=services,
+                network=network_report(s),
                 protocols=s["protocols"],
                 users=list(s.get("users", {})),
                 warp="TCP + UDP" if s.get("warp_udp") else "TCP" if s.get("warp") else "Off",

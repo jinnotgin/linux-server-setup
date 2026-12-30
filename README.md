@@ -2,7 +2,45 @@
 
 One Python 3 script for a fresh systemd VPS. Target systems are Debian 12/13 and Ubuntu 22.04/24.04 on amd64 or arm64. All four releases passed container tests on arm64. Use a disposable VM with provider console access before rolling this out. The script changes the host and cannot roll back an entire provisioning run.
 
-## First deployment
+## Shared IPv4 and NAT VPS
+
+Choose **nat** when the provider forwards a few ports to your server. Copy the provider's actual mappings. VPS Kit does not change the provider firewall, request new forwards or verify upstream reachability. Keep the provider console and current SSH session available.
+
+For example, suppose SSH is forwarded from 35022 to 22 and you have one additional public number 35023 for both TCP and UDP. Configure your DNS and certificate first, then use the wizard or merge these fields into a private JSON config.
+
+```json
+{
+  "network": {
+    "mode": "nat",
+    "public_ip": "203.0.113.8",
+    "ssh_external": 35022,
+    "ssh_internal": 22,
+    "tcp": "35023:2200",
+    "udp": "35023:2200",
+    "relay": 0
+  },
+  "protocols": ["vision", "hy2"],
+  "shared": true,
+  "host": "edge.example.org",
+  "target": "origin.example.org",
+  "cert": "/etc/letsencrypt/live/edge.example.org/fullchain.pem",
+  "key": "/etc/letsencrypt/live/edge.example.org/privkey.pem",
+  "warp": true,
+  "count": 2,
+  "firewall": true,
+  "tailscale_ssh": false
+}
+```
+
+Replace sample values. This example omits account creation and Tailscale enrollment. Add their configuration below or use interactive setup. The public hostname must resolve to the shared address. Supply a certificate matching that hostname for Hysteria 2. Vision uses TCP and Hysteria 2 uses UDP on local 2200. QR links advertise 35023. Direct and WARP logins use distinct credentials on each listener. WARP's application UDP limitations still apply.
+
+- Use comma-separated public ports, inclusive ranges or translated ranges. For example, `35023-35025:2200,35030` maps 35023–35025 to 2200–2202 and 35030 to itself. Limit each pool to 1024 entries. Leave UDP empty on TCP-only providers. Exclude SSH. Shadowsocks needs an identical TCP and UDP pair. The allocator retains existing assignments where possible. Reimport changed links after pool edits.
+- Use the **existing internal SSH port** for the `ssh` config field when creating an admin. Keep the provider forward. Log in from a second terminal with `ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -p 35022 ops@edge.example.org` in this example. Run `sudo --preserve-env=SSH_CONNECTION vps-kit finalize-ssh` there. Verify another fresh login. Finalization disables password and root access and preserves the internal listener. Do not close port 22 when it is the provider's SSH destination.
+- Relay hosting defaults off on NAT. To opt in, include a UDP mapping with identical public and internal ports in the pool and set `network.relay` to that number. Tailscale can still use other relays without hosting one. The dashboard connects over Tailscale to the internal SSH port. On NAT hosts retaining 22, leave `tailscale_ssh` false so OpenSSH handles dashboard keys.
+- Use `dedicated` for normal public hosts, `dual` for dual-stack inventory, `ipv6` to bind proxies to a specific local IPv6 literal or `tailscale` to bind proxies to the node's Tailscale IPv4. The latter two use the supplied address as the client endpoint. They do not restrict management SSH. For TLS, the certificate needs to cover the endpoint. Dedicated and dual use the system's wildcard listeners.
+- **Migration** — New proxy installations share ports by default. Existing installs retain separate listeners on refresh, add and revoke. To migrate, reselect protocols and choose shared listeners or pass `"shared": true`. This rotates all credentials so old WARP clients cannot silently connect as direct clients. Reimport all profiles. NAT requires shared listeners. Keep a snapshot for rollback. When changing network settings on an active proxy, include its complete desired protocol and WARP configuration.
+
+## First deployment on a dedicated address
 
 1. Take a snapshot. Keep your original SSH session open. Allow TCP 22 and your new port (default 2222) in the provider firewall. Start with a standard OpenSSH installation listening on 22. Check for existing UFW rules, SSH overrides and services using the ports below. UFW switches to default deny incoming. Pre-existing allow rules remain.
 2. Copy `setup.py` to the host. Install Python 3 if absent. From the directory containing the file, run
@@ -27,7 +65,9 @@ One Python 3 script for a fresh systemd VPS. Target systems are Debian 12/13 and
 
 Choose proxy setup explicitly. Enter a public DNS name or IPv4 address for the VPS. The interactive default for a fresh installation is Vision, plus Hysteria 2 when the kernel reports at least 384 MiB. Existing selections are preserved at the prompt. These are starting points, not capacity guarantees. One pinned Xray process serves all profiles. This keeps the service count low. We haven't benchmarked it against standalone Hysteria.
 
-| Config ID | Profile | Direct | Via WARP |
+New installs use the third column for both paths on dedicated hosts. The last column applies only to existing separate-port deployments. NAT uses your allocated ports instead.
+
+| Config ID | Profile | Direct / shared | Legacy WARP |
 |---|---|---|---|
 | vision | VLESS Vision REALITY | 10443 TCP | 10444 TCP |
 | hy2 | Hysteria 2 | 443 UDP | 444 UDP |
@@ -95,6 +135,6 @@ For multiple servers, run the [separate fleet console](dashboard/README.md) on a
 
 ## Reproduce the mock VPS tests
 
-Run `tests/run.sh` (default Debian 12) or prefix it with `BASE=debian:trixie-slim`, `BASE=ubuntu:22.04` or `BASE=ubuntu:24.04`. Run with Docker, Python 3, curl, shasum and unzip. It downloads the pinned core and runs unprivileged Docker test environments (root inside the container, no host networking or privileged mode). Real Xray clients send HTTP requests over all twelve profiles to distinguish direct and simulated WARP paths. A Hysteria 2 client also sends a UDP DNS probe through the mock SOCKS5 relay. Only the test config allows the loopback HTTP target. Tests also generate QR codes, create a sudo user, check sshd settings, sign in with a key and simulate UFW inventory, swap setup, timer installation and removal.
+Run `tests/run.sh` (default Debian 12) or prefix it with `BASE=debian:trixie-slim`, `BASE=ubuntu:22.04` or `BASE=ubuntu:24.04`. Run with Docker, Python 3, curl, shasum and unzip. It downloads the pinned core and runs unprivileged Docker test environments (root inside the container, no host networking or privileged mode). Real Xray clients send HTTP requests over forwarded loopback ports for all twelve profiles to distinguish direct and simulated WARP paths. A Hysteria 2 client also sends a UDP DNS probe through the mock SOCKS5 relay. Only the test config allows the loopback HTTP target. Tests also generate QR codes, create a sudo user, check sshd settings, sign in with a key through both forwarded and dedicated SSH ports and simulate UFW inventory, swap setup, timer installation and removal.
 
-These tests exclude live systemd, host firewall enforcement, swap activation, Cloudflare and Tailscale enrollment, certificate renewal, actual WARP egress, real client QR import and connectivity from China. Before fleet deployment, test those on a disposable VM, reboot, verify both SSH paths and timer persistence, revoke a credential and confirm that only the intended profiles stop working.
+These tests exclude provider NAT, live systemd, host firewall enforcement, swap activation, Cloudflare and Tailscale enrollment, certificate renewal, actual WARP egress, real client QR import and connectivity from China. Before fleet deployment, test those on a disposable VM, reboot, verify both SSH paths and timer persistence, revoke a credential and confirm that only the intended profiles stop working.

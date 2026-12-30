@@ -28,6 +28,16 @@ for i, (name, region, total, used) in enumerate(
     ]
 ):
     demo[name] = dict(
+        network=dict(
+            mode="nat" if i in (0, 1, 4) else "dual",
+            public="203.0.113.8" if i in (0, 1, 4) else "198.51.100." + str(i + 10),
+            udp=i != 4,
+            ipv6=i != 1,
+            tail="Running",
+            rows=[["ssh", "tcp", 35022 + i * 10, 22], ["vision", "tcp", 35023 + i * 10, 2200]]
+            + ([["hy2", "udp", 35023 + i * 10, 2200]] if i != 4 else []),
+            free={"tcp": [f"{35024 + i * 10}→2201"], "udp": []} if i in (0, 1, 4) else {},
+        ),
         region=region,
         ip="100.78.4." + str(11 + i),
         total=total,
@@ -40,6 +50,44 @@ for i, (name, region, total, used) in enumerate(
         warp=["TCP", "Off", "TCP + UDP"][i % 3],
         users=["user" + str(n + 1) for n in range([6, 3, 8, 5, 2, 4][i])],
     )
+
+
+def inventory():
+    results = list(pool.map(status, nodes))
+    claims = {}
+    for node in results:
+        node["conflicts"] = []
+        net = node.get("network", {})
+        try:
+            if net:
+                if (
+                    not isinstance(net["mode"], str)
+                    or not isinstance(net["public"], str)
+                    or not isinstance(net["rows"], list)
+                    or not isinstance(net["free"], dict)
+                ):
+                    raise ValueError()
+                for service, kind, a, b in net["rows"]:
+                    if kind not in ("tcp", "udp") or type(a) != int or type(b) != int:
+                        raise ValueError()
+                if not all(isinstance(items, list) for items in net["free"].values()):
+                    raise ValueError()
+            elif "network" in node:
+                raise ValueError()
+        except (KeyError, TypeError, ValueError):
+            node.pop("network", None)
+            continue
+        if not net.get("public") or net.get("mode") == "tailscale":
+            continue
+        for service, transport, external, _ in net["rows"]:
+            key = (net["public"].lower(), transport, external)
+            claims.setdefault(key, []).append(node)
+    for (_, transport, port), owners in claims.items():
+        if len(owners) > 1:
+            for node in owners:
+                others = ", ".join(n["name"] for n in owners if n is not node)
+                node["conflicts"].append(f"{port}/{transport} also on {others}")
+    return results
 
 
 def remote(name, request):
@@ -126,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         if self.path == "/api/nodes":
-            self.respond(200, dict(demo=args.demo, nodes=list(pool.map(status, nodes))))
+            self.respond(200, dict(demo=args.demo, nodes=inventory()))
         elif self.path in ("/", "/app.js", "/style.css"):
             filename, mime = {
                 "/": ("index.html", "text/html; charset=utf-8"),

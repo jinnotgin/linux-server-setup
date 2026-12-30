@@ -97,8 +97,10 @@ def exercise(s):
     for port in [18080, 40001]:
         service = socketserver.ThreadingTCPServer(("127.0.0.1", port), Endpoint)
         threading.Thread(target=service.serve_forever, daemon=True).start()
+    paths = list(v.profiles(s))
+    paths.extend((p, s["ipv6_port"], r) for p, _, r in v.profiles(s) if p in ("hy2", "vless"))
     cfg = {"inbounds": [], "outbounds": [], "routing": {"rules": []}}
-    for i, (proto, port, route) in enumerate(v.profiles(s)):
+    for i, (proto, port, route) in enumerate(paths):
         tag = str(i)
         cfg["inbounds"].append(
             {
@@ -110,6 +112,8 @@ def exercise(s):
             }
         )
         settings = {"address": "127.0.0.1", "port": s["mapping"][proto][0]}
+        if port == s["ipv6_port"]:
+            settings.update(address=s["ipv6"], port=port)
         obj = {"tag": tag, "protocol": proto, "settings": settings}
         user = s["users"]["user1"]
         if route == "warp" and s.get("shared"):
@@ -164,7 +168,7 @@ def exercise(s):
         v.udp_probe(40001)
         # Real Hysteria 2 UDP datagram through Xray to the local stand-in.
         v.udp_probe(10000 + list(v.profiles(s)).index(("hy2", s["mapping"]["hy2"][1], "warp")))
-        for i, (proto, port, route) in enumerate(v.profiles(s)):
+        for i, (proto, port, route) in enumerate(paths):
             print("Request", proto, route, flush=True)
             assert (
                 v.out(

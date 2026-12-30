@@ -113,6 +113,7 @@ assert all(
     r.get("network") != "udp" or r["outboundTag"] == "reject"
     for r in v.config({**s, "warp_udp": False})["routing"]["rules"]
 )
+s.update(ipv6="::1", ipv6_port=8443)
 cfg = v.config(s)
 assert len(cfg["routing"]["rules"]) == 3
 # Permit only the test endpoint on loopback in the isolated container.
@@ -133,11 +134,11 @@ class Target(socketserver.BaseRequestHandler):
             pass
 
 
-target = socketserver.ThreadingTCPServer(("127.0.0.1", 9443), Target)
+target = socketserver.ThreadingTCPServer(("127.0.0.1", 19443), Target)
 threading.Thread(target=target.serve_forever, daemon=True).start()
 for inbound in cfg["inbounds"]:
     if "realitySettings" in inbound.get("streamSettings", {}):
-        inbound["streamSettings"]["realitySettings"]["target"] = "127.0.0.1:9443"
+        inbound["streamSettings"]["realitySettings"]["target"] = "127.0.0.1:19443"
 v.write(Path("/tmp/server.json"), json.dumps(cfg))
 server = subprocess.Popen(["/x", "run", "-config", "/tmp/server.json"])
 try:

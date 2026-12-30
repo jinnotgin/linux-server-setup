@@ -141,7 +141,14 @@ def inventory():
         if not net.get("public") or net.get("mode") == "tailscale":
             continue
         for service, transport, external, _ in net["rows"]:
-            key = (net["public"].lower(), transport, external)
+            address = net["public"]
+            if service.endswith(" IPv6"):
+                address = net.get("ipv6_address")
+            elif service.endswith(" CDN"):
+                continue  # CDN edge ports are shared between hostnames.
+            if not isinstance(address, str) or not address:
+                continue
+            key = (address.lower(), transport, external)
             claims.setdefault(key, []).append(node)
     for (_, transport, port), owners in claims.items():
         if len(owners) > 1:

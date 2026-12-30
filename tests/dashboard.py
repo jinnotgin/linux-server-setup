@@ -114,7 +114,12 @@ def report(name):
             "mode": "nat",
             "public": "203.0.113.1",
             "free": {},
-            "rows": [["proxy", "udp" if name == "udp" else "tcp", 35023, 443]],
+            "ipv6_address": "2001:db8::" + str(console.nodes.index(name) + 1),
+            "rows": [
+                ["proxy", "udp" if name == "udp" else "tcp", 35023, 443],
+                ["vless IPv6", "tcp", 8443, 8443],
+                ["vless CDN", "tcp", 8443, 8443],
+            ],
         }
     if name == "broken":
         del result["network"]["rows"]

@@ -36,7 +36,7 @@ BUILDS = {
 }
 REALITY = {"vision", "xreality"}
 TLS = {"vless", "hy2", "trojan"}
-PORTS = {"vision": 10443, "xreality": 11443, "hy2": 443, "vless": 443, "trojan": 8443, "ss": 8388}
+PORTS = {"vision": 10443, "xreality": 11443, "hy2": 8443, "vless": 8443, "trojan": 9443, "ss": 8388}
 TEMP = ".outpost-"
 METHOD = "2022-blake3-aes-128-gcm"
 
@@ -181,6 +181,10 @@ def reserved(s):
     }
 
 
+def extra_ipv6(s):
+    return s.get("ipv6") and nat(s)
+
+
 def allocate(s):
     net = s.get("network", {})
     require(
@@ -228,6 +232,9 @@ def allocate(s):
                 "Listener conflicts with reserved port",
             )
         return {}
+    if extra_ipv6(s):
+        for proto in {"vless", "hy2"}.intersection(s["protocols"]):
+            require(s["ipv6_port"] not in blocked[transports(proto)[0]], "Reserved IPv6 port")
     result = {}
 
     def candidates(proto):
@@ -235,12 +242,15 @@ def allocate(s):
         return [
             (a, b)
             for a, b in pools[kinds[0]].items()
-            if all(pools[t].get(a) == b and b not in blocked[t] for t in kinds)
+            if (not extra_ipv6(s) or b != s["ipv6_port"] or proto in ("vless", "hy2"))
+            and all(pools[t].get(a) == b and b not in blocked[t] for t in kinds)
         ]
 
     # Reserve paired TCP/UDP slots before single-transport protocols.
     ordered = sorted(s["protocols"], key=lambda p: (p != "ss", p not in s.get("mapping", {})))
     for proto in ordered:
+        if extra_ipv6(s) and proto in ("vless", "hy2") and not pools[transports(proto)[0]]:
+            continue  # This transport is available only over IPv6.
         options = candidates(proto)
         require(options, f"No available {'/'.join(transports(proto))} mapping for {proto}")
         old = tuple(s.get("mapping", {}).get(proto, []))
@@ -266,7 +276,7 @@ def published(s):
     if relay(s):
         ports.add(f"{relay(s)}/udp")
     if net.get("mode") != "tailscale":
-        for proto, port, _ in profiles(s):
+        for proto, port, _, _ in proxy_listeners(s):
             ports.update(f"{port}/{t}" for t in transports(proto))
     return ports
 
@@ -378,6 +388,89 @@ def ssh(s, lock=False):
     s["locked"] = lock
 
 
+RELEASE = 1
+RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINo7KdbFMGL/eElDY95B8MlnaaQK7aNJhb7uo8kCXEB9"
+RELEASE_URL = "https://github.com/jinnotgin/linux-server-setup/releases/latest/download"
+CLI = Path("/usr/local/sbin/outpost")
+
+
+def schedule_updates(s):
+    if s["auto_update"]:
+        apt("openssh-client", "curl", "ca-certificates")
+        if Path(__file__).resolve() != CLI:
+            write(CLI, Path(__file__).read_text(), 0o755)
+        timer("update", f"{CLI} scheduled-update", "daily")
+    elif (UNITS / "outpost-update.timer").exists():
+        run("systemctl", "disable", "--now", "outpost-update.timer")
+
+
+def self_update(s):
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        directory = Path(tmp)
+        candidate = directory / "setup.py"
+        signature = directory / "setup.py.sig"
+        allowed = directory / "signers"
+        write(allowed, "outpost " + RELEASE_KEY + "\n")
+        for path in (candidate, signature):
+            status = out(
+                "curl",
+                "-q",
+                "-sSL",
+                "--proto",
+                "=https",
+                "--max-time",
+                "90",
+                "--max-filesize",
+                "1048576",
+                "-w",
+                "%{http_code}",
+                "-o",
+                path,
+                f"{RELEASE_URL}/{path.name}",
+            )
+            if status == "404" and path == candidate:
+                print("No Outpost release asset published.")
+                return
+            require(status == "200", f"Cannot download {path.name} (HTTP {status})")
+        source = candidate.read_text()
+        run(
+            "ssh-keygen",
+            "-Y",
+            "verify",
+            "-f",
+            allowed,
+            "-I",
+            "outpost",
+            "-n",
+            "outpost-release",
+            "-s",
+            signature,
+            data=source,
+        )
+        version = re.search(r"^RELEASE = ([0-9]+)$", source, re.MULTILINE)
+        require(version, "Missing release number")
+        if int(version[1]) <= RELEASE:
+            print(f"Outpost release {RELEASE} is current or newer.")
+            return
+        require(source.startswith("#!/usr/bin/env python3\n"), "Invalid Outpost executable")
+        run("/usr/bin/python3", "-I", candidate, "--help", capture=True)
+        targets = [(CLI, 0o755)]
+        if s.get("monitor"):
+            targets.append((ROOT / "check.py", 0o600))
+        if s.get("acme_email"):
+            targets.append((ROOT / "renew.py", 0o600))
+        previous = {path: path.read_text() for path, _ in targets}
+        write(ROOT / "outpost.previous", previous[CLI])
+        try:
+            for path, mode in targets:
+                write(path, source, mode)
+        except BaseException:
+            for path, mode in targets:
+                write(path, previous[path], mode)
+            raise
+        print(f"Installed Outpost release {version[1]}.")
+
+
 def install_core():
     arch, digest = BUILDS[out("dpkg", "--print-architecture")]
     with tempfile.TemporaryDirectory(dir=BIN.parent) as d:
@@ -424,6 +517,18 @@ def profiles(s):
             yield proto, local + (0 if s.get("shared") else warp), "warp" if warp else "direct"
 
 
+def proxy_listeners(s):
+    for proto, port, route in profiles(s):
+        if s.get("shared") and route == "warp":
+            continue
+        if extra_ipv6(s) and proto not in s["mapping"]:
+            yield proto, s["ipv6_port"], route, s["ipv6"]
+            continue
+        yield proto, port, route, None
+        if extra_ipv6(s) and proto in ("vless", "hy2") and port != s["ipv6_port"]:
+            yield proto, s["ipv6_port"], route, s["ipv6"]
+
+
 def prepare(s):
     for user in s["users"].values():
         user.setdefault("hy2", secrets.token_urlsafe(24))
@@ -452,10 +557,8 @@ def config(s):
         )
         if not s.get("warp_udp"):
             outs.append({"protocol": "blackhole", "tag": "reject"})
-    for proto, port, route in profiles(s):
-        if s.get("shared") and route == "warp":
-            continue
-        tag = proto + "-" + route
+    for proto, port, route, address in proxy_listeners(s):
+        tag = proto + "-" + route + ("-ipv6" if address else "")
         protocol = {"ss": "shadowsocks", "hy2": "hysteria", "trojan": "trojan"}.get(proto, "vless")
         clients = []
         for name, account in s["users"].items():
@@ -476,7 +579,9 @@ def config(s):
                 clients.append(client)
         settings = {"clients": clients}
         obj = {"tag": tag, "port": port, "protocol": protocol, "settings": settings}
-        if s.get("network", {}).get("mode") in ("ipv6", "tailscale"):
+        if address:
+            obj["listen"] = address
+        elif s.get("network", {}).get("mode") in ("ipv6", "tailscale"):
             obj["listen"] = s["host"]
         if protocol == "vless":
             settings["decryption"] = "none"
@@ -544,7 +649,7 @@ def links(s, name):
             user = user["warp"]
         scheme = {"vision": "vless", "xreality": "vless", "hy2": "hysteria2"}.get(proto, proto)
         auth = user["vless" if proto in REALITY else proto]
-        params = {"sni": s["host"]}
+        params = {"sni": s.get("sni", s["host"])}
         if proto == "ss":
             auth = METHOD + ":" + quote(s["psk"] + ":" + auth, safe="")
             params = {}
@@ -558,13 +663,144 @@ def links(s, name):
             params.update(type="xhttp", mode="auto", path=s["path"])
         if scheme == "vless":
             params.update(encryption="none")
-        query = "?" + urlencode(params) if params else ""
-        yield f"{scheme}://{auth}@{host}:{port}{query}#{name}-{proto}-{route}"
+        endpoints = [(host, port, "", params)]
+        if extra_ipv6(s) and proto in ("vless", "hy2"):
+            if proto not in s["mapping"]:
+                endpoints.clear()
+            endpoints.append((f"[{s['ipv6']}]", s["ipv6_port"], "-ipv6", params))
+        if proto == "vless" and s.get("cdn"):
+            cdn = s["cdn"]
+            endpoints.append((cdn, s["cdn_port"], "-cdn", dict(params, sni=cdn, host=cdn)))
+        for address, public, suffix, options in endpoints:
+            query = "?" + urlencode(options) if options else ""
+            yield f"{scheme}://{auth}@{address}:{public}{query}#{name}-{proto}{suffix}-{route}"
 
 
 def unit(name, body):
     write(UNITS / name, body, 0o644)
     run("systemctl", "daemon-reload")
+
+
+TLS_OPTIONS = {"sni", "ipv6", "ipv6_port", "cdn", "cdn_port", "acme_email", "dns_credentials"}
+
+
+def validate_tls(c, net):
+    def domain(name):
+        return isinstance(name, str) and re.fullmatch(
+            r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}", name
+        )
+
+    c.setdefault("sni", c["host"])
+    require(c["sni"] == c["host"] or domain(c["sni"]), "Invalid TLS hostname")
+    for field in ("ipv6", "cdn"):
+        port = field + "_port"
+        if field in c:
+            n = c.setdefault(port, 8443)
+            require(type(n) is int and 1 <= n <= 65535, "Invalid " + port)
+        else:
+            require(port not in c, "Missing " + field)
+    if "ipv6" in c:
+        require(
+            net.get("mode") == "nat" and {"vless", "hy2"}.intersection(c["protocols"]),
+            "Additional IPv6 requires NAT XHTTP or Hysteria",
+        )
+        addr = ipaddress.IPv6Address(c["ipv6"])
+        require(
+            not (addr.is_unspecified or addr.is_multicast or addr.ipv4_mapped or addr.scope_id),
+            "Use a specific IPv6 address",
+        )
+        c["ipv6"] = str(addr)
+    if "cdn" in c:
+        require(
+            domain(c["cdn"]) and "vless" in c["protocols"] and net.get("mode") not in ("ipv6", "tailscale"),
+            "CDN requires public XHTTP TLS",
+        )
+    if "acme_email" in c or "dns_credentials" in c:
+        require(not {"cert", "key"}.intersection(c), "Choose ACME or manual PEM files")
+        require(
+            domain(c["sni"]) and re.fullmatch(r"[^@\s]+@[^@\s]+", c.get("acme_email", "")),
+            "DNS-01 requires a certificate hostname and email",
+        )
+        credentials = Path(c["dns_credentials"])
+        require(
+            credentials.is_absolute()
+            and credentials.is_file()
+            and credentials.stat().st_uid == 0
+            and not credentials.stat().st_mode & 0o077,
+            "Use a root-owned private Cloudflare INI file",
+        )
+    else:
+        for k in ("cert", "key"):
+            require(Path(c[k]).is_absolute() and Path(c[k]).is_file(), "Supply absolute PEM paths")
+        check_pair(c)
+
+
+def issue(c):
+    import hashlib
+
+    names = sorted({c["sni"], c.get("cdn", c["sni"])})
+    lineage = "outpost-" + hashlib.sha256(",".join(names).encode()).hexdigest()[:16]
+    directory = ROOT / "acme"
+    run(
+        "certbot",
+        "certonly",
+        "--config-dir",
+        directory,
+        "--non-interactive",
+        "--agree-tos",
+        "--email",
+        c["acme_email"],
+        "--dns-cloudflare",
+        "--dns-cloudflare-credentials",
+        c["dns_credentials"],
+        "--dns-cloudflare-propagation-seconds",
+        "60",
+        "--cert-name",
+        lineage,
+        "--keep-until-expiring",
+        "-d",
+        ",".join(names),
+    )
+    live = directory / "live" / lineage
+    c.update(cert=str(live / "fullchain.pem"), key=str(live / "privkey.pem"))
+    check_pair(c)
+
+
+def renewal_timer(s):
+    if not s.get("acme_email"):
+        if (UNITS / "outpost-renew.timer").exists():
+            run("systemctl", "disable", "--now", "outpost-renew.timer")
+        return
+    write(ROOT / "renew.py", Path(__file__).read_text())
+    timer("renew", f"/usr/bin/python3 {ROOT}/renew.py renew", "*-*-* 00,12:00:00")
+
+
+def timer(action, command, schedule):
+    name = "outpost-" + action
+    unit(
+        name + ".service",
+        f"""[Unit]
+Description=Outpost {action}
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart={command}
+TimeoutStartSec=15min
+""",
+    )
+    unit(
+        name + ".timer",
+        f"""[Unit]
+Description=Schedule Outpost {action}
+[Timer]
+OnCalendar={schedule}
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+""",
+    )
+    run("systemctl", "enable", "--now", name + ".timer")
 
 
 def check_pair(c):
@@ -735,7 +971,7 @@ def check(s):
     if s.get("warp_udp"):
         udp_probe(s["warp_port"])
     listeners = out("ss", "-Hlnptu")
-    for proto, port, _ in profiles(s):
+    for proto, port, _, _ in proxy_listeners(s):
         if not all(
             re.search(rf"^{t}\s.*:{port} .*vps-xray", listeners, re.MULTILINE) for t in transports(proto)
         ):
@@ -847,6 +1083,10 @@ def remove(s, what):
             s.pop(key, None)
         s["protocols"] = []
         s["mapping"] = {}
+    if (what == "proxy" or what in PORTS) and not TLS.intersection(s["protocols"]):
+        for key in TLS_OPTIONS | {"cert", "key"}:
+            s.pop(key, None)
+        renewal_timer(s)
     save(s)
     run("systemctl", "daemon-reload")
     firewall(s)
@@ -857,8 +1097,15 @@ def yes(question, default=False):
     return reply == "y" or reply == "yes" or (not reply and default)
 
 
+def default_protocols(net, ipv6=None):
+    return [p for p in ("vless", "hy2") if ipv6 or net.get("mode") != "nat" or net.get(transports(p)[0])]
+
+
 def prompt(s):
     c = {"update": yes("Upgrade installed packages?", True), "swap": yes("Add swap if missing?", True)}
+    c["auto_update"] = yes(
+        "Install signed Outpost releases from GitHub automatically?", s.get("auto_update", True)
+    )
     net = s.get("network", {})
     if (not net and not s["protocols"]) or yes("Edit network settings?"):
         mode = (
@@ -902,12 +1149,12 @@ def prompt(s):
         c["network"] = net
     if yes("Configure proxy services?"):
         ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
-        default = " ".join(s["protocols"]) or ("vision hy2" if ram >= 384 else "vision")
-        if net.get("mode") == "nat" and not s["protocols"]:
-            default = "vision" if net.get("tcp") else ""
-            if net.get("udp") and (ram >= 384 or not default):
-                default = (default + " hy2").strip()
-        print(f"{ram} MiB RAM. Below 384 MiB, start with Vision alone and measure before adding WARP.")
+        if net.get("mode") == "nat":
+            address = input("Additional local IPv6 for XHTTP and Hysteria [skip]: ").strip()
+            if address:
+                c.update(ipv6=address, ipv6_port=int(input("IPv6 port [8443]: ") or 8443))
+        default = " ".join(s["protocols"] or default_protocols(net, c.get("ipv6")))
+        print(f"{ram} MiB RAM. Measure memory under load before adding WARP.")
         c["protocols"] = (
             input(f"Protocols: vision hy2 xreality vless ss trojan [{default}]: ") or default
         ).split()
@@ -919,7 +1166,18 @@ def prompt(s):
         if REALITY.intersection(c["protocols"]):
             c["target"] = input("REALITY TLS 1.3 target hostname: ").strip()
         if TLS.intersection(c["protocols"]):
-            c.update(cert=input("Fullchain PEM path: "), key=input("Private key PEM path: "))
+            c["sni"] = input("TLS certificate hostname [proxy host]: ").strip() or c["host"]
+            if "vless" in c["protocols"] and net.get("mode") not in ("tailscale", "ipv6"):
+                cdn = input("Authorized CDN hostname for XHTTP [skip]: ").strip()
+                if cdn:
+                    c.update(cdn=cdn, cdn_port=int(input("CDN HTTPS port [8443]: ") or 8443))
+            if yes("Use Let's Encrypt DNS-01 via Cloudflare and accept Let's Encrypt terms?"):
+                c.update(
+                    acme_email=input("Email: ").strip(),
+                    dns_credentials=input("Cloudflare INI path: ").strip(),
+                )
+            else:
+                c.update(cert=input("Fullchain PEM path: "), key=input("Private key PEM path: "))
         if not s["protocols"]:
             c["count"] = int(input("How many credentials? [1] ") or 1)
         if yes("Use an existing local WARP SOCKS5 gateway with UDP?", bool(s.get("warp_port"))):
@@ -936,10 +1194,21 @@ def prompt(s):
 
 
 def apply(s, c, distro, codename):
-    flags = {"tailscale_ssh", "shared", "swap", "update", "tailscale", "warp", "monitor", "firewall"}
+    flags = {
+        "auto_update",
+        "tailscale_ssh",
+        "shared",
+        "swap",
+        "update",
+        "tailscale",
+        "warp",
+        "monitor",
+        "firewall",
+    }
     require(
         not set(c)
         - flags
+        - TLS_OPTIONS
         - {
             "target",
             "warp_port",
@@ -964,6 +1233,12 @@ def apply(s, c, distro, codename):
         run("sshd", "-t")
     net = c.get("network", s.get("network", {}))
     require(isinstance(net, dict), "Expected network object")
+    if "host" in c and "protocols" not in c:
+        c = dict(c, protocols=default_protocols(net, c.get("ipv6")))
+    require(
+        not TLS_OPTIONS.intersection(c) or TLS.intersection(c.get("protocols", [])),
+        "Select TLS protocols for TLS options",
+    )
     mapped = net.get("mode") == "nat"
     if mapped:
         require(net.get("public_ip"), "Specify shared public IP")
@@ -1026,9 +1301,7 @@ def apply(s, c, distro, codename):
                 "Provide separate REALITY TLS hostname",
             )
         if TLS.intersection(p):
-            for k in ["cert", "key"]:
-                require(Path(c[k]).is_absolute() and Path(c[k]).is_file(), "Supply absolute PEM paths")
-            check_pair(c)
+            validate_tls(c, net)
     if "warp_port" in c:
         require(
             c.get("warp") and type(c["warp_port"]) is int and 1 <= c["warp_port"] <= 65535,
@@ -1060,6 +1333,8 @@ def apply(s, c, distro, codename):
         "tailscale": s.get("tailscale") or c.get("tailscale"),
     }
     if c.get("protocols"):
+        for key in TLS_OPTIONS - c.keys():
+            planned.pop(key, None)
         planned.update(warp=c.get("warp", False), warp_port=c.get("warp_port", 40001))
     mapping = allocate(planned)
     if s["protocols"] and "protocols" not in c:
@@ -1123,6 +1398,9 @@ def apply(s, c, distro, codename):
         s["tailscale"] = True
         save(s)
     if c.get("protocols"):
+        if c.get("acme_email"):
+            apt("certbot", "python3-certbot-dns-cloudflare")
+            issue(c)
         apt("qrencode")
         install_core()
         s.pop("warp_port", None)
@@ -1143,6 +1421,9 @@ def apply(s, c, distro, codename):
                     ss=psk(),
                 )
             print("Migrated credentials. Reimport every profile after success.")
+        for key in TLS_OPTIONS | {"cert", "key"}:
+            s.pop(key, None)
+        s.update({k: c[k] for k in TLS_OPTIONS.intersection(c)})
         s.update(network=net, shared=shared, mapping=mapping)
         s.update(protocols=c["protocols"], host=c["host"], warp=c.get("warp", False))
         if REALITY.intersection(s["protocols"]):
@@ -1150,6 +1431,7 @@ def apply(s, c, distro, codename):
         if TLS.intersection(s["protocols"]):
             s.update(cert=c["cert"], key=c["key"])
         proxy(s)
+        renewal_timer(s)
         firewall(s)
     if s.get("tailscale") and (c.get("tailscale") or "network" in c or "tailscale_ssh" in c):
         ts_ssh = c.get(
@@ -1168,6 +1450,8 @@ def apply(s, c, distro, codename):
     if c.get("monitor"):
         monitor()
         s.update(monitor=True, heartbeat=c.get("heartbeat", s.get("heartbeat", "")))
+    s["auto_update"] = c.get("auto_update", s.get("auto_update", True))
+    schedule_updates(s)
     save(s)
     print("Setup complete.")
     if Path("/run/reboot-required").exists():
@@ -1182,6 +1466,8 @@ def network_report(s):
         rows.append(["relay", "udp", relay(s), relay(s)])
     for proto, port, route in profiles(s):
         if route == "warp" and s.get("shared"):
+            continue
+        if extra_ipv6(s) and proto not in s["mapping"]:
             continue
         for t in transports(proto):
             rows.append(
@@ -1200,6 +1486,13 @@ def network_report(s):
                 for a, b in pool(net.get(t, "")).items()
                 if b not in reserved(s)[t] and not any(k == t and (a == x or b == y) for _, k, x, y in rows)
             ]
+    if extra_ipv6(s):
+        for proto in ("vless", "hy2"):
+            if proto in s["protocols"]:
+                rows.append([proto + " IPv6", transports(proto)[0], s["ipv6_port"], s["ipv6_port"]])
+    if s.get("cdn") and "vless" in s["protocols"]:
+        origin = s["ipv6_port"] if extra_ipv6(s) else s["mapping"].get("vless", [0, PORTS["vless"]])[1]
+        rows.append(["vless CDN", "tcp", s["cdn_port"], origin])
     tail = "Unmanaged"
     if s.get("tailscale"):
         try:
@@ -1209,6 +1502,8 @@ def network_report(s):
     return dict(
         mode=net.get("mode", "dedicated"),
         public=net.get("public_ip", s.get("host", "")),
+        ipv6_address=s.get("ipv6", ""),
+        cdn=s.get("cdn", ""),
         rows=rows,
         free=free,
         tail=tail,
@@ -1332,7 +1627,9 @@ def lock():
 def main():
     parser = argparse.ArgumentParser(description="Outpost — provision and manage a Linux server")
     parser.add_argument(
-        "action", nargs="?", help="setup, finalize-ssh, check, add, revoke, qr, refresh or remove"
+        "action",
+        nargs="?",
+        help="setup, finalize-ssh, check, add, revoke, qr, refresh, self-update, auto-update on/off or remove",
     )
     parser.add_argument("value", nargs="?")
     parser.add_argument("--config", type=Path)
@@ -1378,6 +1675,25 @@ def main():
         action = (
             input("setup / finalize-ssh / add / revoke / qr / refresh / check / remove [setup]: ") or "setup"
         )
+    if action in ("auto-update", "self-update", "scheduled-update"):
+        held = lock()
+        s = load()
+        if action == "auto-update":
+            require(value in ("on", "off"), "Use auto-update on or off")
+            s["auto_update"] = value == "on"
+            schedule_updates(s)
+            save(s)
+        elif action == "self-update" or s.get("auto_update"):
+            self_update(s)
+        return
+    if action == "renew":
+        held = lock()
+        s = load()
+        if s.get("acme_email"):
+            issue(s)
+            if json.loads((ROOT / "xray.json").read_text()) != config(s):
+                proxy(s)
+        return
     if action == "check":
         check(s)
         return

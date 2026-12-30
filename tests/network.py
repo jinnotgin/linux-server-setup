@@ -46,6 +46,7 @@ class Install(unittest.TestCase):
         for target, replacement in [
             ("run", run),
             ("proxy", proxy),
+            ("write", lambda *args: None),
             ("save", lambda s: None),
             ("install_core", lambda: None),
             ("check_pair", lambda c: None),
@@ -95,6 +96,144 @@ class Install(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "udp"):
             self.install()
         self.assertFalse(any(cmd[0] == "apt-get" for cmd in self.commands))
+
+    def test_default_routes(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        del self.config["protocols"]
+        self.config.update(
+            host="203.0.113.8",
+            sni="direct.example.org",
+            ipv6="2001:db8::1",
+            cdn="cdn.example.org",
+            cert=__file__,
+            key=__file__,
+        )
+        self.install()
+        self.assertEqual(self.host["protocols"], ["vless", "hy2"])
+        self.assertTrue(self.host["auto_update"])
+        self.assertIn(("systemctl", "enable", "--now", "outpost-update.timer"), self.commands)
+        self.assertEqual(
+            kit.published(self.host), {"22/tcp", "21000/tcp", "21000/udp", "8443/tcp", "8443/udp"}
+        )
+        urls = [urlsplit(link) for link in kit.links(self.host, "user1")]
+        self.assertEqual(len(urls), 5)
+        for url in urls:
+            params = parse_qs(url.query)
+            if url.hostname == "cdn.example.org":
+                self.assertEqual(url.scheme, "vless")
+                self.assertEqual(params["host"], params["sni"])
+                self.assertEqual(params["sni"], [url.hostname])
+            else:
+                self.assertEqual(params["sni"], ["direct.example.org"])
+            self.assertEqual(url.port, 35023 if url.hostname == "203.0.113.8" else 8443)
+        self.assertEqual(len(kit.config(self.host)["inbounds"]), 4)
+        self.config["network"]["udp"] = ""
+        self.install()
+        self.assertEqual(len(list(kit.links(self.host, "user1"))), 4)
+        self.assertEqual(len(kit.config(self.host)["inbounds"]), 3)
+
+    def test_dedicated_and_disable(self):
+        self.config = {
+            "host": "edge.example.org",
+            "cert": __file__,
+            "key": __file__,
+            "swap": False,
+            "auto_update": False,
+        }
+        self.install()
+        self.assertEqual(kit.published(self.host), {"22/tcp", "8443/tcp", "8443/udp"})
+        self.assertFalse(self.host["auto_update"])
+        self.config = {"swap": False}
+        self.install()
+        self.assertFalse(self.host["auto_update"])
+
+    def test_shared_local_and_ipv6_port(self):
+        self.config.update(protocols=["vless", "hy2"], ipv6="2001:db8::9", cert=__file__, key=__file__)
+        self.config["network"].update(tcp="35023:8443", udp="35023:8443")
+        self.install()
+        self.assertEqual(len(kit.config(self.host)["inbounds"]), 2)
+        self.assertEqual(len(list(kit.links(self.host, "user1"))), 4)
+
+    def test_health_checks_extra_ipv6(self):
+        self.config.update(
+            protocols=["vless", "hy2"], ipv6="2001:db8::9", cert=__file__, key=__file__, tailscale=False
+        )
+        self.install()
+        sockets = "tcp LISTEN *:21000 vps-xray\nudp UNCONN *:21000 vps-xray\ntcp LISTEN [::]:8443 vps-xray"
+        with patch.object(kit, "service_up", return_value=True), patch.object(kit, "out") as inventory:
+            inventory.return_value = sockets
+            with self.assertRaisesRegex(ValueError, "hy28443"):
+                kit.check(self.host)
+            inventory.return_value += "\nudp UNCONN [::]:8443 vps-xray"
+            kit.check(self.host)
+
+    def test_reject_invalid_endpoints_before_install(self):
+        self.config.update(protocols=["vless"], cert=__file__, key=__file__)
+        for options in (
+            {"ipv6": "::"},
+            {"ipv6": "2001:db8::8", "ipv6_port": 22},
+            {"cdn": "broken/path"},
+            {"cdn": "edge.example.org", "cdn_port": 65536},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                kit.apply(self.host, {**self.config, **options}, "debian", "bookworm")
+        self.assertFalse(any(cmd[0] == "apt-get" for cmd in self.commands))
+
+    def test_dns_certificate(self):
+        c = {
+            "sni": "direct.example.org",
+            "cdn": "cdn.example.org",
+            "acme_email": "ops@example.org",
+            "dns_credentials": "/root/token.ini",
+        }
+        kit.issue(c)
+        self.assertIn("cdn.example.org,direct.example.org", self.commands[-1])
+        self.assertIn("--keep-until-expiring", self.commands[-1])
+        self.assertEqual(Path(c["cert"]).parent, Path(c["key"]).parent)
+
+
+class Updates(unittest.TestCase):
+    def test_signed_update(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "key"
+            cli = root / "outpost"
+            cli.write_text("previous")
+            (root / "check.py").write_text("previous")
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+            source = root / "setup.py"
+            source.write_text(f"#!/usr/bin/env python3\nRELEASE = {kit.RELEASE + 1}\n")
+            subprocess.run(
+                ["ssh-keygen", "-Y", "sign", "-f", key, "-n", "outpost-release", source], check=True
+            )
+            original = kit.run
+
+            def run(*args, **kwargs):
+                if args[0] == "curl":
+                    target = args[args.index("-o") + 1]
+                    target.write_bytes((root / target.name).read_bytes())
+                    return "200"
+                else:
+                    return original(*args, **kwargs)
+
+            with patch.multiple(
+                kit, ROOT=root, CLI=cli, run=run, RELEASE_KEY=key.with_suffix(".pub").read_text()
+            ):
+                with patch.object(kit, "RELEASE", kit.RELEASE + 2):
+                    kit.self_update({})
+                self.assertEqual(cli.read_text(), "previous")
+                kit.self_update({"monitor": True})
+                self.assertEqual(cli.read_text(), source.read_text())
+                self.assertEqual((root / "check.py").read_text(), source.read_text())
+                self.assertEqual((root / "outpost.previous").read_text(), "previous")
+                source.write_text("tampered")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    kit.self_update({})
+                self.assertNotEqual(cli.read_text(), "tampered")
 
 
 if __name__ == "__main__":

@@ -190,6 +190,13 @@ def after_reboot():
     print("     " + sh("outpost check").strip())
     assert "outpost.swap" in sh("swapon --show") and "Status: active" in sh("ufw status")
     sh("systemctl is-active vps-health.timer")
+    sh("systemctl is-active outpost-update.timer")
+    sh("outpost auto-update off")
+    assert not state()["auto_update"]
+    sh("systemctl is-active outpost-update.timer", ok=False)
+    sh("outpost auto-update on")
+    sh("systemctl is-active outpost-update.timer")
+    passed("automatic updates survive reboot and can be disabled and re-enabled")
     assert fetch(s, "vision", s["users"]["user2"])
     passed("SSH, firewall, swap, timer and proxy survive a reboot")
 
@@ -205,7 +212,7 @@ def after_reboot():
     passed("finalize closes port 22 and allows only key logins")
 
     sh("outpost remove trojan")
-    assert "trojan" not in state()["protocols"] and "8443" not in sh("ufw status")
+    assert "trojan" not in state()["protocols"] and str(v.PORTS["trojan"]) not in sh("ufw status")
     sh("outpost remove proxy")
     sh("outpost remove monitor")
     sh("outpost remove swap")

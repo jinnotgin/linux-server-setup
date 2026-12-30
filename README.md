@@ -1,102 +1,140 @@
-# Linux Server Setup
+# VPS Kit
 
-This repository provides purpose-based interactive setup scripts for Ubuntu/Debian-like hosts:
+One Python 3 script for a fresh systemd VPS. Target systems are Debian 12/13 and Ubuntu 22.04/24.04 on amd64 or arm64. All four releases passed container tests on arm64. Use a disposable VM with provider console access before rolling this out. The script changes the host and cannot roll back an entire provisioning run.
 
-- `scripts/linux-server-setup.sh`: general server setup, SSH hardening, optional Tailscale exit-node/subnet-router setup, UFW, and optional host-level healthchecks.io uptime ping.
-- `scripts/docker-portainer-setup.sh`: Docker Engine, Docker Compose plugin, Portainer CE, and optional Portainer backups to Google Drive via `rclone`.
-- `scripts/copyparty-setup.sh`: standalone Copyparty file-server stack rendering.
-- `scripts/tunnel-stack-setup.sh`: tunnel/proxy Docker stack rendering for Certbot, Nginx, VLESS, Hysteria2, and WARP variants.
-- `scripts/media-stack-setup.sh`: Jellyfin + Radarr + Sonarr + Prowlarr + Byparr + Profilarr stack rendering, with optional SMB/CIFS mount setup and HTTPS via Cloudflare DNS-01.
-- `scripts/healthcheck-setup.sh`: host-level healthchecks.io uptime ping using a systemd service and timer.
+## Shared IPv4 and NAT VPS
 
-`setup.sh` is a launcher that lets you run one purpose script, a comma-separated set of scripts in the order you choose, or all purpose scripts in order.
+Choose **nat** when the provider forwards a few ports to your server. Copy the provider's actual mappings. VPS Kit does not change the provider firewall, request new forwards or verify upstream reachability. Keep the provider console and current SSH session available.
 
-## Domain roles (Cloudflare vs direct)
-- Provide one or two domains. With one domain, pick a mode: **CDN** (Cloudflare OK) for VLESS over WebSocket only, or **Direct** (no CDN) for Hysteria2 + VLESS Vision + VLESS XHTTP Reality.
-- With two domains, assign one as the **CDN domain** (VLESS+WS only) and one as the **Direct domain** (Hysteria2 + Vision + XHTTP Reality). Certbot is configured for all selected domains.
+For example, suppose SSH is forwarded from 35022 to 22 and you have one additional public number 35023 for both TCP and UDP. Configure your DNS and certificate first, then use the wizard or merge these fields into a private JSON config.
 
-## What the script does
-- Requests sudo when privileged steps are selected.
-- Best-effort optional steps warn and continue where safe; warnings are written to the setup log. Required inputs and template rendering errors still stop the selected setup because continuing would create incomplete files.
-- General Linux setup can update packages, install common packages, check for active swap and optionally create a persistent swapfile, set locale to `en_US.UTF-8`, set timezone to `Asia/Singapore`, create/ensure a sudo user, harden SSH, install Tailscale with exit-node advertising, optionally enable Tailscale SSH, optionally advertise subnet routes, configure Linux IP forwarding and persistent UDP offload tuning for Tailscale routing, configure UFW, and install a host-level healthchecks.io uptime ping.
-- Docker setup can install Docker Engine + Compose plugin, deploy Portainer CE (`portainer/portainer-ce`) on ports `8000` and `9443`, optionally add Docker-friendly UFW rules (`DOCKER-USER` chain in `after.rules`) and open Portainer ports, and configure daily Portainer backups.
-- Portainer backups use `rclone config` with Google Drive OAuth and a remote named `portainer_gdrive`. For a personal Google Drive on a headless server, use browser-based OAuth from another computer when rclone asks for manual authorization; do not use a service account.
-- Tunnel stack setup renders one Portainer-ready Docker Compose file with your inputs under `~/tunnel-stack/docker-compose.yml`, and optionally opens tunnel ports in UFW (using `ufw route allow` only if Docker-friendly rules are already active). It does not launch Docker Compose for you.
-- Host healthcheck setup installs `linux-server-healthcheck.service` and `linux-server-healthcheck.timer`, which ping your healthchecks.io URL every 5 minutes without depending on Docker.
-- Copyparty setup renders its Docker Compose files under `~/copyparty-stack`.
-- The media stack script renders a stack under `~/media-stack/docker-compose.yml` with Jellyfin (8096), Radarr (7878), Sonarr (8989), Prowlarr (9696), Byparr (8191), Profilarr (6868), a Cloudflare DNS-01 certbot, and an Nginx HTTPS reverse proxy (443 → Jellyfin). If SMB mounting is selected, the script installs `cifs-utils`, mounts the share, and writes an `/etc/fstab` entry for persistence; the NAS hostname and IP are also injected via `extra_hosts` into Radarr and Sonarr. The script does not launch Docker Compose for you.
-
-## Usage
-```bash
-git clone https://github.com/jinnotgin/linux-server-setup.git
-cd linux-server-setup
-chmod +x setup.sh
-./setup.sh
+```json
+{
+  "network": {
+    "mode": "nat",
+    "public_ip": "203.0.113.8",
+    "ssh_external": 35022,
+    "ssh_internal": 22,
+    "tcp": "35023:2200",
+    "udp": "35023:2200",
+    "relay": 0
+  },
+  "protocols": ["vision", "hy2"],
+  "shared": true,
+  "host": "edge.example.org",
+  "target": "origin.example.org",
+  "cert": "/etc/letsencrypt/live/edge.example.org/fullchain.pem",
+  "key": "/etc/letsencrypt/live/edge.example.org/privkey.pem",
+  "warp": true,
+  "count": 2,
+  "firewall": true,
+  "tailscale_ssh": false
+}
 ```
 
-The launcher accepts one option or a comma-separated list:
+Replace sample values. This example omits account creation and Tailscale enrollment. Add their configuration below or use interactive setup. The public hostname must resolve to the shared address. Supply a certificate matching that hostname for Hysteria 2. Vision uses TCP and Hysteria 2 uses UDP on local 2200. QR links advertise 35023. Direct and WARP logins use distinct credentials on each listener. WARP's application UDP limitations still apply.
 
-```text
-1       # General Linux server setup
-1,2,4   # Run Linux setup, Docker/Portainer, then tunnel stack setup
-6       # Run all purpose setups in order
+- Use comma-separated public ports, inclusive ranges or translated ranges. For example, `35023-35025:2200,35030` maps 35023–35025 to 2200–2202 and 35030 to itself. Limit each pool to 1024 entries. Leave UDP empty on TCP-only providers. Exclude SSH. Shadowsocks needs an identical TCP and UDP pair. The allocator retains existing assignments where possible. Reimport changed links after pool edits.
+- Use the **existing internal SSH port** for the `ssh` config field when creating an admin. Keep the provider forward. Log in from a second terminal with `ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -p 35022 ops@edge.example.org` in this example. Run `sudo --preserve-env=SSH_CONNECTION vps-kit finalize-ssh` there. Verify another fresh login. Finalization disables password and root access and preserves the internal listener. Do not close port 22 when it is the provider's SSH destination.
+- Relay hosting defaults off on NAT. To opt in, include a UDP mapping with identical public and internal ports in the pool and set `network.relay` to that number. Tailscale can still use other relays without hosting one. The dashboard connects over Tailscale to the internal SSH port. On NAT hosts retaining 22, leave `tailscale_ssh` false so OpenSSH handles dashboard keys.
+- Use `dedicated` for normal public hosts, `dual` for dual-stack inventory, `ipv6` to bind proxies to a specific local IPv6 literal or `tailscale` to bind proxies to the node's Tailscale IPv4. The latter two use the supplied address as the client endpoint. They do not restrict management SSH. For TLS, the certificate needs to cover the endpoint. Dedicated and dual use the system's wildcard listeners.
+- **Migration** — New proxy installations share ports by default. Existing installs retain separate listeners on refresh, add and revoke. To migrate, reselect protocols and choose shared listeners or pass `"shared": true`. This rotates all credentials so old WARP clients cannot silently connect as direct clients. Reimport all profiles. NAT requires shared listeners. Keep a snapshot for rollback. When changing network settings on an active proxy, include its complete desired protocol and WARP configuration.
+
+## First deployment on a dedicated address
+
+1. Take a snapshot. Keep your original SSH session open. Allow TCP 22 and your new port (default 2222) in the provider firewall. Start with a standard OpenSSH installation listening on 22. Check for existing UFW rules, SSH overrides and services using the ports below. UFW switches to default deny incoming. Pre-existing allow rules remain.
+2. Copy `setup.py` to the host. Install Python 3 if absent. From the directory containing the file, run
+
+   ```sh
+   sudo install -m 755 setup.py /usr/local/sbin/vps-kit
+   sudo vps-kit
+   ```
+
+3. Choose a **new** sudo username, paste your public key and set a unique sudo password. While staging, the old SSH authentication policy still applies, including to the new account. Complete the next step promptly. If other components fail after staging, finish SSH separately.
+4. From another terminal, sign in with the key and confirm sudo works. Replace the account, port and address as needed.
+
+   ```sh
+   ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -p 2222 ops@your-server
+   sudo -v
+   sudo --preserve-env=SSH_CONNECTION vps-kit finalize-ssh
+   ```
+
+5. Test another fresh login before ending your recovery session. Verify TCP 22 is closed publicly and remove it from the provider firewall. The script checks sshd configuration and listeners and attempts to restore its previous drop-in on failure. The environment check is a safeguard against mistakes, not proof of key authentication. Custom Match blocks and provider firewalls need independent review. For console recovery, move the VPS Kit SSH drop-in out of the sshd include directory, allow your recovery port in both firewalls, validate with `sshd -t`, reload systemd and restart the applicable SSH socket/service.
+
+## Profiles and ports
+
+Choose proxy setup explicitly. Enter a public DNS name or IPv4 address for the VPS. The interactive default for a fresh installation is Vision, plus Hysteria 2 when the kernel reports at least 384 MiB. Existing selections are preserved at the prompt. These are starting points, not capacity guarantees. One pinned Xray process serves all profiles. This keeps the service count low. We haven't benchmarked it against standalone Hysteria.
+
+New installs use the third column for both paths on dedicated hosts. The last column applies only to existing separate-port deployments. NAT uses your allocated ports instead.
+
+| Config ID | Profile | Direct / shared | Legacy WARP |
+|---|---|---|---|
+| vision | VLESS Vision REALITY | 10443 TCP | 10444 TCP |
+| hy2 | Hysteria 2 | 443 UDP | 444 UDP |
+| xreality | VLESS XHTTP REALITY | 11443 TCP | 11444 TCP |
+| vless | VLESS XHTTP TLS | 443 TCP | 444 TCP |
+| trojan | Trojan TLS | 8443 TCP | 8444 TCP |
+| ss | Shadowsocks 2022 AES-128-GCM | 8388 TCP/UDP | 8389 TCP/UDP |
+
+Open only the selected ports at the provider. The existing vless profile keeps its original ports. REALITY profiles share a generated server key pair and short ID. Supply a separate reachable TLS 1.3 hostname on port 443 for `target`, preferably a site you control supporting HTTP/2. These profiles don't need a local certificate. The hy2, vless and trojan options require an existing trusted full chain and matching unencrypted key, both absolute PEM paths matching the VPS hostname. Run `sudo vps-kit refresh` after renewal. Xray handles TLS directly. No certificate issuer or Nginx is installed.
+
+[REALITY](https://github.com/XTLS/REALITY) and [XHTTP](https://github.com/XTLS/Xray-core/discussions/4113) are separate choices. XHTTP with REALITY remains optional given a [report of intermittent stalls](https://github.com/XTLS/Xray-core/discussions/7766) on this version. [Xray's native Hysteria transport](https://xtls.github.io/en/config/transports/hysteria.html) provides a QUIC alternative where UDP is usable. The pinned build warns about the deprecation of Trojan, Shadowsocks and the blackhole outbound. Retest before upgrading. [Independent measurements](https://gfw.report/publications/usenixsecurity25/en/) document selective QUIC blocking. No profile guarantees reachability. Test from the intended networks.
+
+### WARP and UDP
+
+The transport to the VPS and the traffic leaving it are separate. Hysteria 2 always connects via UDP, even when forwarding a TCP application stream. Direct profiles allow UDP forwarding with compatible clients.
+
+- With `"warp": true`, the installer accepts Cloudflare terms, registers a dedicated client if needed and changes it to local proxy mode on 127.0.0.1 port 40001. This mode rejects application UDP on WARP profiles. [Cloudflare's mode documentation](https://developers.cloudflare.com/warp-client/warp-modes/) describes SOCKS5 without guaranteeing UDP ASSOCIATE. Xray has no direct fallback for WARP profiles.
+- For opt-in UDP, set `"warp": true, "warp_port": 40002` or select an existing gateway interactively. Supply the actual port of a separately provisioned, trusted loopback SOCKS5 gateway routing both TCP and UDP over WARP. This option leaves the vendor daemon untouched. Use an isolated gateway with its own tunnel and fail-closed routing. Do not switch the whole VPS to full tunnel as that can change SSH and direct egress.
+- Setup and timed checks require a WARP HTTPS trace and, for an external gateway, an IPv4 UDP ASSOCIATE and DNS reply from 1.1.1.1. The DNS round trip verifies UDP forwarding only. It cannot prove the UDP exit address. Verify that independently with a controlled external endpoint. The script does not provision an isolated WARP tunnel or continuously enforce gateway behavior.
+
+## Day two
+
+Run `sudo vps-kit` to see user IDs and the interactive menu. Changes restart Xray and interrupt active connections. QR codes and URIs are bearer credentials. Avoid shared terminals, session recording and screenshots. Use clients supporting XHTTP and Shadowsocks 2022 multi-user keys.
+
+```sh
+sudo vps-kit add 2
+sudo vps-kit qr user1
+sudo vps-kit revoke user2
+sudo vps-kit check
+sudo vps-kit remove trojan
+sudo vps-kit remove warp
+sudo vps-kit remove proxy
+sudo vps-kit remove monitor
 ```
 
-You can also run a purpose script directly:
+Run only the actions you intend. Removing the last protocol or the whole proxy deletes all managed proxy credentials, generated configuration, unit and binary. Removing WARP profiles with `remove warp` also disconnects the managed client but leaves an external gateway alone. Removing the whole proxy leaves vendor clients alone. `remove tailscale` disables managed SSH and peer relay settings while retaining tailnet membership. Avoid running this from a Tailscale SSH session. Package repositories, shared packages, sudo users, hardening and firewall defaults remain. The script reconciles its tagged UFW rules. Review `ufw status verbose` afterward. It never purges the host or resets the firewall. Preserve a snapshot if full rollback is needed.
 
-```bash
-chmod +x scripts/*.sh
-./scripts/linux-server-setup.sh
-./scripts/docker-portainer-setup.sh
-./scripts/copyparty-setup.sh
-./scripts/tunnel-stack-setup.sh
-./scripts/media-stack-setup.sh
-./scripts/healthcheck-setup.sh
+State and TLS copies live in the root-only directory `/etc/vps-kit`. Protect backups. A fresh setup with no active swap adds a 512 MiB swap file and fstab entry. This needs a compatible filesystem, 1.5 GiB free and kernel permission. Restricted containers and some copy-on-write filesystems may reject it. Only use `remove swap` with enough available RAM to page everything back in.
+
+## Configuration and fleet operation
+
+Copy `example.json` to a private file, edit it, then run
+
+```sh
+sudo install -m 600 example.json /root/vps.json
+sudoedit /root/vps.json
+sudo vps-kit --config /root/vps.json
 ```
 
-For fresh servers, run the scripts in that order. `setup.sh` also has a "Run all in order" option.
+The example upgrades packages, enables UFW and installs the timer. It omits account creation and proxies. Optional JSON fields follow.
 
-If you download only the launcher with `wget` or `curl`, also download the `scripts/` directory and `docker-templates/` directory. The launcher depends on those files.
+- SSH requires `"ssh": 2222`, `"admin": "ops"`, `"public_key": "ssh-ed25519 ..."` and `"password"` with a unique secret. Remove the plaintext password file after use. Reapplying the same admin and port leaves the existing password and key unchanged. Finalization is always separate.
+- Set `"tailscale": true` and supply `"tailscale_key_file"` with an absolute path to a mode 600 file containing a short-lived auth key for unattended enrollment. Otherwise follow the sign-in URL. Configure [peer relay grants](https://tailscale.com/docs/features/peer-relay) and Tailscale SSH policy separately. Permit UDP 40000 for peer relay and UDP 41641 for direct connectivity. Verify with `tailscale netcheck` and `tailscale ping` from a peer. Direct connectivity generally performs best. This does not advertise an exit node or subnet routes.
+- Supply `"protocols": ["vision", "hy2"]` or a list of IDs from the table, `"host"`, `"target"` for REALITY, PEM paths `"cert"` and `"key"` for TLS, initial `"count": 2` and optional `"warp": true`. Specifying protocols replaces the enabled list and defaults WARP to off. Omit protocols to leave them alone. Use add/revoke after initial creation.
+- Boolean setup switches generally enable or skip steps. Use explicit removal commands to uninstall. Package upgrades use apt without removals. Xray is pinned separately to 26.12.22 and verified by architecture-specific SHA-256. Review new release digests before changing pins. Vendor apt signing keys are also pinned.
+- With `"monitor": true`, a systemd timer checks services and listeners at minutes 00, 20 and 40. It also checks tailnet state and WARP when managed. Set `"heartbeat"` to an external HTTPS success URL for missed-ping alerts. Configure the receiver for 20 minutes plus grace. Without it, only the local journal records the result. Inspect with `journalctl -u vps-health`. Reapply monitor setup after updating the script to refresh its private copy.
 
-Run as root or a sudo-capable user. The scripts will prompt for:
-- Which purpose setup to run.
-- One option or comma-separated options when using `setup.sh`.
-- Sudo password (if needed).
-- The username to create/ensure, and a password if the user is being created.
-- Whether to enable Tailscale SSH.
-- Optional Tailscale subnet routes to advertise, as comma-separated CIDRs.
-- Optional interactive `rclone config` for the Google Drive remote used by Portainer backups.
-- Domain names, email, UUIDs, and other template parameters if you choose to render templates.
-- Optional healthchecks.io ping URL for host uptime monitoring.
+### Deployment choice
 
-Each setup script writes a lightweight finished log under the selected user's `~/linux-server-setup-logs/` with the selected options, generated files, warnings, and follow-up notes. If the selected user's home directory cannot be found, the log falls back to the current user's home directory.
+Native systemd keeps the host free of a container engine and a public management API. Docker offers reproducible images, version rollback and convenient removal for application stacks, but host SSH, firewall, swap and Tailscale still require host changes. Published ports can also complicate firewall policy. Keep Docker for tests and possibly the central controller.
 
-> Re-login after the script finishes so the chosen user picks up new group memberships (sudo/docker).
+At 128 MiB, start with SSH, swap and monitoring, then trial one service at a time. At 256 MiB, measure memory pressure under load before enabling WARP. Start full-stack evaluation at 512 MiB or higher. These are rollout recommendations, not measured minimums. Check `free -m`, `vmstat 1` and kernel OOM logs. Swap cannot guarantee service availability.
 
-## Portainer backup & restore
-See [`docs/portainer-backup.md`](docs/portainer-backup.md) for details on how the daily backup works and how to restore from the archives.
+For multiple servers, run the [separate fleet console](dashboard/README.md) on a trusted Tailscale controller. Start a local demo with `python3 dashboard/server.py --demo` and visit http://127.0.0.1:8765. Only demo mode uses simulated data. The live single-operator UI collects current stats and can add or revoke credentials and reload proxy configuration via restricted SSH. Test authentication and the command allowlist with `python3 tests/dashboard.py`.
 
-## Template overview (`docker-templates/`)
-- The tunnel script renders one stack compose under `~/tunnel-stack/docker-compose.yml` with user ownership:
-  - **tunnel-certbot**: `serversideup/certbot-dns-cloudflare` using Cloudflare DNS-01; certs live in `~/tunnel-stack/ssl` (mounted as `/etc/letsencrypt`), so port 80 is not needed.
-  - **cdn-proxy (Nginx)**: reverse proxy for the CDN domain using certs from `~/tunnel-stack/ssl` (mounted as `/certs`), proxies `/ws` to VLESS WS over `proxy_net`; listens on public port `2083`.
-  - **vless-cdn**: `ghcr.io/xtls/xray-core:latest` serving VLESS over WebSocket (TLS offloaded at `cdn-proxy`); multiple UUID clients supported.
-  - **gateway-router**: Nginx stream router on public port `2053` SNI-routing to CDN (vless-cdn), Direct Vision, and XHTTP Reality; serves the Vision fallback site on 20002.
-  - **vless-direct**: `ghcr.io/xtls/xray-core:latest` with VLESS Vision (XTLS) + VLESS XHTTP Reality, using the Direct domain cert from `/certs`.
-  - **hysteria2**: single-password Hysteria2 using the Direct domain cert; masquerade target configurable.
-- The Copyparty script renders a separate file-server stack under `~/copyparty-stack`; default port 3923.
+## Reproduce the mock VPS tests
 
-After rendering, import `~/tunnel-stack/docker-compose.yml` into Portainer or run it yourself later. The setup script intentionally does not run Docker Compose.
+Run `tests/run.sh` (default Debian 12) or prefix it with `BASE=debian:trixie-slim`, `BASE=ubuntu:22.04` or `BASE=ubuntu:24.04`. Run with Docker, Python 3, curl, shasum and unzip. It downloads the pinned core and runs unprivileged Docker test environments (root inside the container, no host networking or privileged mode). Real Xray clients send HTTP requests over forwarded loopback ports for all twelve profiles to distinguish direct and simulated WARP paths. A Hysteria 2 client also sends a UDP DNS probe through the mock SOCKS5 relay. Only the test config allows the loopback HTTP target. Tests also generate QR codes, create a sudo user, check sshd settings, sign in with a key through both forwarded and dedicated SSH ports and simulate UFW inventory, swap setup, timer installation and removal.
 
-## Notes
-- SSH hardening disables password logins. Ensure you have SSH keys configured before running the script remotely.
-- The script backs up `/etc/ssh/sshd_config` before applying changes.
-- Certbot uses Cloudflare DNS-01 and does not bind port 80. The gateway binds public port `2053`, the CDN proxy binds public port `2083`, Hysteria2 WARP binds public port `8443` TCP/UDP, and Hysteria2 binds public port `8444` TCP/UDP.
-- Keep the CDN domain behind Cloudflare only for VLESS+WS. The Direct domain must not sit behind a CDN for Vision/XHTTP Reality/Hysteria2 to work.
-- Before starting the Portainer stack, create the shared Docker network with `docker network create proxy_net` or create an equivalent external network in Portainer.
-- Hysteria2 uses a generated password; update it in `~/tunnel-stack/hysteria2/hysteria.yaml` if you want a custom value.
-- Tunnel config files and SSL material are rendered under the selected user's home directory (`~/tunnel-stack` with `~/tunnel-stack/ssl` for certs) with user ownership. The generated compose file uses absolute paths into that folder.
-- A client-facing tunnel README with generated connection details is written to `~/tunnel-stack/README.md` after rendering.
-
-## Nginx content seeding
-When rendering tunnel templates, the script can optionally download a static 2048 game (from `jinnotgin/2048`) into `~/tunnel-stack/nginx/www` (CDN site) and `~/tunnel-stack/gateway/www` (Vision fallback site). If you skip the download, a simple placeholder page is written to the respective `www` directories; replace it with your own site files at any time.
+These tests exclude provider NAT, live systemd, host firewall enforcement, swap activation, Cloudflare and Tailscale enrollment, certificate renewal, actual WARP egress, real client QR import and connectivity from China. Before fleet deployment, test those on a disposable VM, reboot, verify both SSH paths and timer persistence, revoke a credential and confirm that only the intended profiles stop working.

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Fleet overview · VPS Kit</title
+  ><link rel="stylesheet" href="/style.css" />
+  <header>
+    <div class="wrap">
+      <strong
+        ><svg viewBox="0 0 30 30" width="31" aria-hidden="true">
+          <path
+            d="M2 9 15 2 28 9 15 16Z M2 15 15 22 28 15 M2 21 15 28 28 21"
+            stroke="#66ebbf"
+            stroke-width="2.5"
+            stroke-linejoin="round"
+            fill="none"
+          /></svg
+        >VPS Kit</strong
+      ><span class="divider">Fleet</span><span id="mode">Connecting…</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="heading">
+      <div>
+        <h1>Fleet overview</h1>
+        <div id="stamp" role="status">Reading inventory…</div>
+      </div>
+      <button id="refresh">↻ &nbsp; Refresh</button>
+    </div>
+    <section id="metrics"></section>
+    <section class="panel">
+      <div class="toolbar">
+        <h2>Servers <span id="count"></span></h2>
+        <input
+          id="search"
+          type="search"
+          placeholder="Search name, IP or region"
+          aria-label="Search servers"
+        /><select id="filter" aria-label="Filter status">
+          <option>All statuses</option>
+          <option>Healthy</option>
+          <option>Degraded</option>
+          <option>Offline</option>
+        </select>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Server</th>
+              <th>Status</th>
+              <th>Network</th>
+              <th>Memory</th>
+              <th>Disk</th>
+              <th>Uptime</th>
+              <th>Users</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p id="empty" hidden>No matching servers</p>
+    </section>
+    <footer>Service status from each host · Refreshes every 60 seconds</footer>
+  </main>
+  <dialog>
+    <div class="heading">
+      <h2 id="name"></h2>
+      <button id="close" aria-label="Close">×</button>
+    </div>
+    <div id="details"></div>
+    <p id="message" role="status"></p>
+  </dialog>
+  <script src="/app.js"></script>
+</html>

@@ -16,5 +16,5 @@ cp setup.py tests/mock.py tests/traffic.py "$tmp/"
 tar -cf "$tmp/test.tar" -C "$tmp" x setup.py mock.py traffic.py
 for mb in 128 256 512; do
   echo "Testing ${mb} MiB"
-  docker run --rm -i --memory="${mb}m" --memory-swap="${mb}m"  -e GOMEMLIMIT=32MiB "$image" sh -ec 'tar -xf -; chmod +x /x; python3 -B /mock.py' < "$tmp/test.tar"
+  docker run --rm -i --memory="${mb}m" --memory-swap="${mb}m" --sysctl net.ipv4.ip_local_reserved_ports=35022-35027 -e GOMEMLIMIT=32MiB "$image" sh -ec 'tar -xf -; chmod +x /x; python3 -B /mock.py' < "$tmp/test.tar"
 done

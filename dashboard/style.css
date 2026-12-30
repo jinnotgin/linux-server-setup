@@ -146,7 +146,7 @@ article strong {
 }
 article span {
   font-size: 18px;
-  color: #8295a4;
+  color: #5b6f7e;
 }
 .panel {
   overflow: hidden;
@@ -220,6 +220,10 @@ td:last-child {
 .Degraded {
   color: #9a5b09;
   background: #fff1d7;
+}
+.Checking {
+  color: #4d6170;
+  background: #eaf0f3;
 }
 .Offline,
 .danger {

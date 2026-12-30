@@ -1,18 +1,23 @@
-# NAT and fleet review
+# Review, December 2026
 
-Two local code reviews covered connectivity and host safety, and the management UI and its SSH integration. The changes are based on commit 13e5fdd.
+Two code reviews (line-level, and security/dashboard/docs) and two manual test sessions on booted VMs covered the rename to Outpost. All confirmed defects below were fixed.
 
-## Findings addressed
+## Installer
 
-- A listening TCP port alone could be mistaken for SSH. NAT setup now checks the effective sshd configuration and listener owner before enabling UFW, retains the internal port during hardening and displays the external login port.
-- Tailscale SSH can take over the dashboard's forced-key OpenSSH connection on tailnet port 22. Fresh NAT enrollment on that internal port defaults to Tailscale SSH off. Keep tailscaled active and use the host's internal SSH port in the inventory.
-- Adding Shadowsocks could unnecessarily move assigned TCP/UDP pairs. The allocator now prefers unused pairs and excludes reserved listeners from the free lists. Health checks distinguish TCP from UDP. Existing monitoring code is refreshed during setup.
-- Invalid mapping metadata from one server could break the fleet view. The controller isolates missing or malformed mapping data. Managed tailnet states other than Running and duplicate public transport/port claims now mark a host degraded.
-- Legacy WARP credentials shared direct identities. Explicit migration rotates the credentials to prevent an old WARP profile from silently becoming direct. Ordinary refresh retains the old layout.
+- The proxy could not start on Ubuntu 22.04: its unit used `%d`, which systemd 249 does not support. Container tests never load the unit, so `tests/vm.sh` now boots real VMs.
+- A certificate that did not match its key was accepted, breaking three protocols while the health check passed. Setup now rejects it.
+- Upgrading OpenSSH while `sshd_config` contained an error took SSH down. Setup validates the existing config first and restarts sshd only when needed.
+- Invalid admin details were rejected after swap and packages had changed. They are now checked first, and a run that fails after creating the account can be resumed.
+- An open menu or idle dashboard connection blocked health checks and caused false alerts. Reads no longer lock, and prompts are answered before locking.
+- A failed firewall or swap step could block later runs. An owner's `ufw limit` rule was replaced with a plain `allow`.
+- After a reboot, Ubuntu 24.04 was reported unhealthy until the first SSH login.
+- An interrupted revoke could later restore the credential.
+- Setup now waits for first-boot package updates and keeps local config files.
 
-## Evidence and limits
+## Dashboard
 
-- Debian 12/13 and Ubuntu 22.04/24.04 on arm64 passed at 128, 256 and 512 MiB in Docker. Each run made twelve TCP requests through local port translators to real Xray inbounds, including Hysteria 2 over UDP. Each also passed a UDP DNS probe through Hysteria 2 and a simulated WARP gateway, and key-based SSH login through forwarded 35022 to 22 and dedicated 2222. The SSH test waits for the socket to listen after an initial startup race.
-- Run `python3 tests/network.py` for mocked provisioning, repeated setup, migration and failure cases. Run `python3 tests/dashboard.py` for authentication, allowed operations and conflict detection. Run `tests/run.sh` per base image as described in the README.
-- Chrome demo checks covered shared-address search, port details, filtering, add/revoke, reload and dialog width at 390 pixels.
-- Tests do not establish provider reachability, actual WARP exits, live Tailscale enrollment, systemd socket activation, UFW enforcement or swap behavior on a booted host. Validate with a console-backed canary, including an independent external SSH login, UDP probe, reboot and separate direct/WARP exit checks. The dashboard reports configured claims, not the provider's forwarding table.
+- One malformed reply could blank the page or inject markup. Replies are now size-limited and validated.
+- One slow server delayed all others. Slow servers now show as Checking.
+- Labels, focus and contrast were improved for keyboard and screen reader use.
+
+See the Tests section of the README for coverage and what remains untested.

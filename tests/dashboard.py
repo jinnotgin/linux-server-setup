@@ -22,17 +22,40 @@ with tempfile.TemporaryDirectory() as td:
         f.write_text("temporary-test-string-only")
         f.chmod(0o600)
     (root / "fleet.json").write_text(
-        json.dumps({"sg1": {"ip": "100.65.1.2", "port": 2222, "region": "Singapore"}})
+        json.dumps(
+            {
+                name: {"ip": f"100.65.1.{port}", "port": port, "region": "Singapore"}
+                for name, port in dict(sg1=1, null=2, markup=3, infinite=4, huge=5, slow=6).items()
+            }
+            | {"here": {"region": "Home", "local": True}}
+        )
     )
     fake = root / "ssh"
-    fake.write_text("""#!/bin/sh
-cat >>requests
-case "$(tail -1 requests)" in
-*status*) echo '{"services":{},"users":[]}' ;;
+    good_reply = dict(
+        used=1, total=2, disk=3, load=0.1, uptime=4, services={}, users=["user1"], protocols=[], warp="Off"
+    )
+    markup = {**good_reply, "users": {"length": "<b>injected</b>"}}
+    fake.write_text(f"""#!/bin/sh
+read -r request
+case "$*" in
+*fleet@100.65.1.2*) echo null; exit ;;
+*fleet@100.65.1.3*) echo '{json.dumps(markup)}'; exit ;;
+*fleet@100.65.1.4*) echo '{json.dumps({**good_reply, "load": float("inf")})}'; exit ;;
+*fleet@100.65.1.5*) exec yes ;;
+*fleet@100.65.1.6*) exec sleep 30 ;;
+esac
+echo "$request" >>requests
+case "$request" in
+*status*) echo '{json.dumps(good_reply)}' ;;
 *) echo DONE ;;
 esac
 """)
     fake.chmod(0o700)
+    sudo = root / "sudo"
+    sudo.write_text(f"""#!/bin/sh
+[ "$*" = "-n /usr/local/sbin/outpost fleet" ] && echo '{json.dumps(good_reply)}'
+""")
+    sudo.chmod(0o700)
     app = subprocess.Popen(
         [sys.executable, str(server), "--port", str(port)],
         cwd=root,
@@ -50,7 +73,7 @@ esac
         }
 
         def call(headers, body=None):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
             conn.request(
                 "POST" if body else "GET", "/api/manage" if body else "/api/nodes", body, headers
             )
@@ -60,7 +83,11 @@ esac
             return result
 
         assert call({})[0] == 401
-        assert call(auth)[1]["nodes"][0]["online"]
+        fleet = {n["name"]: n for n in call(auth)[1]["nodes"]}
+        # Bad or slow servers stay isolated from the healthy one.
+        assert [name for name, n in fleet.items() if n["online"]] == ["sg1", "here"]
+        assert [name for name, n in fleet.items() if n.get("checking")] == ["slow"]
+        assert fleet["sg1"]["users"] == ["user1"]
         cmd = json.dumps({"action": "add", "name": "sg1"})
         assert call(auth, cmd)[0] == 403
         good = {**auth, "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}

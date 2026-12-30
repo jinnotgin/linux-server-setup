@@ -48,6 +48,7 @@ class Install(unittest.TestCase):
             ("proxy", proxy),
             ("save", lambda s: None),
             ("install_core", lambda: None),
+            ("check_pair", lambda c: None),
             ("vendor", lambda *args: None),
         ]:
             mock = patch.object(kit, target, replacement)

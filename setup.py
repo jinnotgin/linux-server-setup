@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Server Kit manager for fresh Debian and Ubuntu hosts."""
+"""Outpost manager for fresh Debian and Ubuntu hosts."""
 
 import argparse
 import base64
@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,8 +20,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-# Keep the original state and ownership markers on existing installations.
-KIT = "vps-kit" if Path("/etc/vps-kit").is_dir() and not Path("/etc/server-kit").exists() else "server-kit"
+KIT = "outpost"
 ROOT = Path("/etc") / KIT
 STATE = ROOT / "state.json"
 UNITS = Path("/etc/systemd/system")
@@ -37,6 +37,7 @@ BUILDS = {
 REALITY = {"vision", "xreality"}
 TLS = {"vless", "hy2", "trojan"}
 PORTS = {"vision": 10443, "xreality": 11443, "hy2": 443, "vless": 443, "trojan": 8443, "ss": 8388}
+TEMP = ".outpost-"
 METHOD = "2022-blake3-aes-128-gcm"
 
 
@@ -63,19 +64,58 @@ def active(unit):
     return subprocess.call(["systemctl", "is-active", "--quiet", unit]) == 0
 
 
+def service_up(unit):
+    # Ubuntu 24.04 starts ssh.service on the first connection to ssh.socket.
+    return active(unit) or (unit == "ssh" and active("ssh.socket"))
+
+
 def write(path, content, mode=0o600):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
-        f.write(content)
-    os.chmod(f.name, mode)
-    os.replace(f.name, path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=TEMP, mode="w", delete=False) as f:
+        try:
+            f.write(content)
+            f.flush()
+            os.chmod(f.name, mode)
+            os.replace(f.name, path)
+        except BaseException:
+            os.unlink(f.name)
+            raise
 
 
 def save(s):
     write(STATE, json.dumps(s, indent=2) + "\n")
 
 
+def apt_get(*args):
+    # First-boot upgrades often hold the lock. Keep local config files on upgrade.
+    run(
+        "apt-get",
+        "-y",
+        "-o",
+        "DPkg::Lock::Timeout=300",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        *args,
+    )
+
+
+def apt_update():
+    # DPkg::Lock::Timeout does not cover the package list lock.
+    lists = Path("/var/lib/apt/lists/lock")
+    for _ in range(60 if lists.exists() else 0):
+        with lists.open("a") as f:
+            try:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                print("Waiting for another package update to finish")
+                time.sleep(5)
+    apt_get("update")
+
+
 def apt(*packages):
-    run("apt-get", "-y", "--no-install-recommends", "install", *packages)
+    apt_get("--no-install-recommends", "install", *packages)
 
 
 def swap():
@@ -83,7 +123,7 @@ def swap():
         return
     fstab = FSTAB
     require(
-        not SWAP.exists() and str(SWAP) not in fstab.read_text(), "Inspect inactive Server Kit swap first"
+        not SWAP.exists() and str(SWAP) not in fstab.read_text(), "Inspect inactive Outpost swap first"
     )
     require(shutil.disk_usage("/").free > 1536 * 1024**2, "Need 1.5 GiB free for swap and packages")
     SWAP.touch(mode=0o600, exist_ok=False)
@@ -91,7 +131,7 @@ def swap():
         run("dd", "if=/dev/zero", "of=" + str(SWAP), "bs=1M", "count=512", "status=none")
         run("mkswap", SWAP)
         run("swapon", SWAP)
-    except Exception:
+    except BaseException:
         SWAP.unlink()
         raise
     with fstab.open("a") as f:
@@ -243,7 +283,9 @@ def firewall(s):
     )
     wanted = published(s)
     for port in sorted(wanted - owned):
-        if not re.search(r"^ufw allow " + re.escape(port) + r"( |$)", listing, re.MULTILINE):
+        rule = re.search(rf"^ufw (\w+) {re.escape(port)}( |$)", listing, re.MULTILINE)
+        require(not rule or rule[1] in ("allow", "limit"), f"An existing UFW rule blocks {port}")
+        if not rule:  # Keep the owner's allow or rate limit.
             run("ufw", "allow", port, "comment", KIT)
     for port in sorted(owned - wanted):
         run("ufw", "--force", "delete", "allow", port)
@@ -251,7 +293,8 @@ def firewall(s):
     run("ufw", "--force", "enable")
 
 
-def admin(c):
+def check_admin(c, s):
+    """Validate the account before anything on the host changes."""
     name = c["admin"]
     require(re.fullmatch("[a-z][a-z0-9_-]{0,30}", name) and name != "root", "Invalid admin")
     key = c["public_key"].strip()
@@ -260,11 +303,24 @@ def admin(c):
         "Provide one SSH public key",
     )
     run("ssh-keygen", "-l", "-f", "-", data=key + "\n")
-    password = c.get("password") or getpass.getpass("New sudo password: ")
+    password = c.get("password")
     require(password and "\n" not in password and ":" not in password, "Invalid password")
     home = Path("/home") / name
-    require(not home.exists() and not home.is_symlink(), "Choose a new account")
-    run("useradd", "-m", "-U", "-s", "/bin/bash", "-G", "sudo", name)
+    pending = s.get("pending_admin")
+    require(pending in (None, name), f"Finish setup with {pending} or delete that account first")
+    exists = subprocess.call(["id", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    if not (pending and exists):
+        require(not exists and not home.exists() and not home.is_symlink(), "Choose a new account")
+    return name, key, password, home, exists
+
+
+def admin(c, s):
+    """Create the sudo account. A rerun resumes an account this script started."""
+    name, key, password, home, exists = check_admin(c, s)
+    if not exists:
+        s["pending_admin"] = name
+        save(s)
+        run("useradd", "-m", "-U", "-s", "/bin/bash", "-G", "sudo", name)
     run("chpasswd", data=name + ":" + password + "\n")
     # Install as the user to avoid following user-controlled links as root.
     run("runuser", "-u", name, "--", "mkdir", "-m700", "-p", home / ".ssh")
@@ -275,13 +331,16 @@ def ssh(s, lock=False):
     port = s["ssh"]
     old = SSH.read_text() if SSH.exists() else None
     settings = f"Port {port}\nPubkeyAuthentication yes\n"
-    if nat(s):
+    if nat(s) and not (old and f"Port {port}" in old.splitlines()):
         settings = "PubkeyAuthentication yes\n"
     if lock:
         settings += "PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
-    elif not nat(s):
+    elif not nat(s) and port != 22:
         settings += "Port 22\n"
+    keep22 = nat(s) or port == 22
+    run("sshd", "-t")
     sock = active("ssh.socket")
+    restarted = False
 
     def restart():
         run("systemctl", "daemon-reload")
@@ -300,21 +359,23 @@ def ssh(s, lock=False):
         if lock:
             require(
                 all(x in effective for x in settings.lower().splitlines())
-                and (nat(s) or "port 22" not in effective),
-                "Conflicting sshd settings",
+                and (keep22 or "port 22" not in effective),
+                "Another sshd setting conflicts. Look for Port, PermitRootLogin or PasswordAuthentication in /etc/ssh",
             )
+        restarted = True
         restart()
         listeners = out("ss", "-Hlnpt")
         require(
-            f":{port} " in listeners and (nat(s) or not lock or ":22 " not in listeners),
+            f":{port} " in listeners and (keep22 or not lock or ":22 " not in listeners),
             "Check SSH listeners",
         )
-    except Exception:
+    except BaseException:
         if old is None:
             SSH.unlink(missing_ok=True)
         else:
             write(SSH, old)
-        restart()
+        if restarted:
+            restart()
         raise
     s["locked"] = lock
 
@@ -510,7 +571,19 @@ def unit(name, body):
     run("systemctl", "daemon-reload")
 
 
+def check_pair(c):
+    """Xray only warns about an unusable certificate, then refuses every TLS client."""
+    import ssl as tls
+
+    try:
+        tls.SSLContext(tls.PROTOCOL_TLS_SERVER).load_cert_chain(c["cert"], c["key"], password=lambda: "")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Certificate and key cannot be used together: {error}") from error
+
+
 def proxy(s):
+    if TLS.intersection(s["protocols"]):
+        check_pair(s)
     s["mapping"] = allocate(s)
     prepare(s)
     path = ROOT / "xray.json"
@@ -520,12 +593,12 @@ def proxy(s):
     unit(
         "vps-proxy.service",
         f"""[Unit]
-Description=Server Kit proxy
+Description=Outpost proxy
 After=network.target
 [Service]
 DynamicUser=yes
 LoadCredential=xray.json:{ROOT}/xray.json
-ExecStart=/usr/local/bin/vps-xray run -config %d/xray.json
+ExecStart=/usr/local/bin/vps-xray run -config ${{CREDENTIALS_DIRECTORY}}/xray.json
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
@@ -540,21 +613,21 @@ WantedBy=multi-user.target
 """,
     )
     previous = path.read_text() if path.exists() else None
-    os.replace(candidate, path)
     try:
+        os.replace(candidate, path)
         run("systemctl", "enable", "vps-proxy")
         run("systemctl", "restart", "vps-proxy")
         time.sleep(1)
         require(active("vps-proxy"), "Xray failed, inspect journalctl -u vps-proxy")
-    except Exception:
+        save(s)
+    except BaseException:
         if previous:
             write(path, previous)
             run("systemctl", "restart", "vps-proxy")
         else:
             run("systemctl", "disable", "--now", "vps-proxy")
-            path.unlink()
+            path.unlink(missing_ok=True)
         raise
-    save(s)
 
 
 def vendor(package, distro, codename):
@@ -580,7 +653,7 @@ def vendor(package, distro, codename):
         f"deb [signed-by={dest}] {source}\n",
         0o644,
     )
-    run("apt-get", "update")
+    apt_update()
     apt(package)
 
 
@@ -655,7 +728,7 @@ def warp_ok(port=40001):
 def check(s):
     issues = []
     for feature, service in [("ssh", "ssh"), ("protocols", "vps-proxy"), ("tailscale", "tailscaled")]:
-        if s.get(feature) and not active(service):
+        if s.get(feature) and not service_up(service):
             issues.append(service)
     if s.get("ssh") and f":{s['ssh']} " not in out("ss", "-Hlnpt"):
         issues.append("SSH port")
@@ -696,7 +769,7 @@ def monitor():
     unit(
         "vps-health.service",
         f"""[Unit]
-Description=Check Server Kit services
+Description=Check Outpost services
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 {ROOT}/check.py check
@@ -741,14 +814,15 @@ def remove(s, what):
         s.pop("warp_port", None)
         s.pop("warp_udp", None)
         proxy(s)
-        if managed:
-            run("warp-cli", "disconnect")
+        firewall(s)
+        if managed and subprocess.call(["warp-cli", "disconnect"]):
+            print("Warning: WARP profiles removed, but warp-cli could not disconnect.", file=sys.stderr)
     elif what == "tailscale":
         require(s.get("tailscale"), "Tailscale not managed")
         run("tailscale", "set", "--ssh=false", "--relay-server-port=")
         s.pop("tailscale")
         s.pop("tailscale_ssh", None)
-    elif what in PORTS and len(s["protocols"]) > 1:
+    elif what in s["protocols"] and len(s["protocols"]) > 1:
         s["protocols"].remove(what)
         proxy(s)
     else:
@@ -763,6 +837,7 @@ def remove(s, what):
             (ROOT / name).unlink(missing_ok=True)
         for key in [
             "users",
+            "shared",
             "psk",
             "path",
             "private",
@@ -813,6 +888,7 @@ def prompt(s):
         c.update(
             admin=input("New admin name: ").strip(),
             public_key=input("SSH public key: "),
+            password=getpass.getpass("New sudo password: "),
             ssh=net.get("ssh_internal", 22)
             if net.get("mode") == "nat"
             else int(input("New SSH port [2222]: ") or 2222),
@@ -893,6 +969,9 @@ def apply(s, c, distro, codename):
         "Unknown config field",
     )
     require(all(type(c.get(k, False)) is bool for k in flags), "Expected boolean option")
+    if shutil.which("sshd"):
+        # A package upgrade restarts sshd, so an existing config error would cut off SSH.
+        run("sshd", "-t")
     net = c.get("network", s.get("network", {}))
     require(isinstance(net, dict), "Expected network object")
     mapped = net.get("mode") == "nat"
@@ -912,7 +991,11 @@ def apply(s, c, distro, codename):
             s.get("ssh") or s["network"].get("ssh_internal", 22) == 22,
             "Verify and migrate nonstandard SSH manually before leaving NAT mode",
         )
-    if s["protocols"] and net != s.get("network", {}):
+
+    def layout(n):
+        return {k: v for k, v in n.items() if k != "relay"}
+
+    if s["protocols"] and layout(net) != layout(s.get("network", {})):
         require("protocols" in c, "Reselect protocols when changing network")
     if "ssh" in c and s.get("ssh"):
         require(
@@ -929,6 +1012,7 @@ def apply(s, c, distro, codename):
             )
             require(not out("ss", "-Hlnt", "sport", "=", str(port)), "SSH port busy")
         require("admin" in c and "public_key" in c, "SSH requires admin and public_key")
+        check_admin(c, s)
         require(mapped or ":22 " in out("ss", "-Hlnpt"), "Expected SSH on 22 before staging")
     if c.get("firewall") and not s.get("ssh"):
         require(
@@ -954,6 +1038,7 @@ def apply(s, c, distro, codename):
         if TLS.intersection(p):
             for k in ["cert", "key"]:
                 require(Path(c[k]).is_absolute() and Path(c[k]).is_file(), "Supply absolute PEM paths")
+            check_pair(c)
     if "warp_port" in c:
         require(
             c.get("warp") and type(c["warp_port"]) is int and 1 <= c["warp_port"] <= 65535,
@@ -987,7 +1072,9 @@ def apply(s, c, distro, codename):
     if c.get("protocols"):
         planned.update(warp=c.get("warp", False), warp_port=c.get("warp_port", 40001))
     mapping = allocate(planned)
-    if not s["protocols"]:
+    if s["protocols"] and "protocols" not in c:
+        require(mapping == s.get("mapping", {}), "Relay port is in use by a proxy. Reselect protocols")
+    if not s["protocols"] or "protocols" not in c:
         s["network"] = net
     elif (
         mapped
@@ -998,27 +1085,33 @@ def apply(s, c, distro, codename):
     if mapping:
         print("Public → local ports:", mapping)
     if c.get("swap", True):
-        swap()
-    run("apt-get", "update")
+        try:
+            swap()
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            # Containers and some filesystems forbid swap. The rest still works.
+            print(f"Warning: continuing without swap. {error}", file=sys.stderr)
+    apt_update()
     if c.get("update"):
-        run("apt-get", "-y", "--no-remove", "upgrade")
+        apt_get("--no-remove", "upgrade")
     apt("ca-certificates", "curl", "iproute2")
+    guarded = bool(s.get("firewall") or c.get("firewall"))
     if c.get("firewall"):
         apt("ufw")
-        s["firewall"] = True
     if "ssh" in c:
         apt("openssh-server", "sudo")
-        admin(c)
-        s.update(ssh=c["ssh"], admin=c["admin"])
-        staged = {**s, "network": net}
+        admin(c, s)
+        staged = {**s, "network": net, "ssh": c["ssh"], "firewall": guarded}
         firewall(staged)
         ssh(staged)
-        s["locked"] = False
+        s.pop("pending_admin", None)
+        s.update(ssh=c["ssh"], admin=c["admin"], firewall=guarded, locked=False)
+        save(s)
         print(
             f"Keep this session open. Test ssh -p {net.get('ssh_external', s['ssh'])} {s['admin']}@HOST then run finalize-ssh with sudo."
         )
+    firewall({**s, "network": net, "firewall": guarded})
+    s["firewall"] = guarded
     save(s)
-    firewall({**s, "network": net})
     if c.get("tailscale"):
         if not shutil.which("tailscale"):
             vendor("tailscale", distro, codename)
@@ -1084,8 +1177,9 @@ def apply(s, c, distro, codename):
         write(ROOT / "check.py", Path(__file__).read_text())
     if c.get("monitor"):
         monitor()
-        s.update(monitor=True, heartbeat=c.get("heartbeat", ""))
+        s.update(monitor=True, heartbeat=c.get("heartbeat", s.get("heartbeat", "")))
     save(s)
+    print("Setup complete.")
 
 
 def network_report(s):
@@ -1138,8 +1232,7 @@ def network_report(s):
     )
 
 
-def fleet(s):
-    request = json.loads(sys.stdin.buffer.readline(1024))
+def fleet(s, request):
     action = request["action"]
     if action != "status":
         require(s["protocols"], "No proxy")
@@ -1159,7 +1252,7 @@ def fleet(s):
     }
     disk = shutil.disk_usage("/")
     services = {
-        unit: active(unit)
+        unit: service_up(unit)
         for flag, unit in [
             ("ssh", "ssh"),
             ("tailscale", "tailscaled"),
@@ -1186,9 +1279,69 @@ def fleet(s):
     )
 
 
+def state_root(etc):
+    """Find an existing installation without claiming unrelated directories."""
+
+    def private(path):
+        info = path.lstat()
+        return info.st_uid == os.geteuid() and not info.st_mode & 0o022 and not path.is_symlink()
+
+    installed = []
+    for path in (etc / name for name in ("outpost", "server-kit", "vps-kit")):
+        state = path / "state.json"
+        require(not path.is_symlink() and not state.is_symlink(), f"Refusing symlink at {path}")
+        if state.is_file():
+            require(private(path) and private(state), f"Unsafe state ownership or permissions in {path}")
+            data = json.loads(state.read_text())
+            require(
+                isinstance(data, dict) and isinstance(data.get("protocols"), list),
+                f"Unrecognized state in {path}",
+            )
+            installed.append(path)
+    require(len(installed) <= 1, "Multiple Outpost state files found. Resolve before proceeding.")
+    if installed:
+        return installed[0]
+    root = etc / "outpost"
+    if root.exists():
+        require(
+            root.is_dir()
+            and private(root)
+            and all(p.name == "lock" or p.name.startswith(TEMP) for p in root.iterdir()),
+            f"Refusing to adopt unrelated {root}",
+        )
+    return root
+
+
+def configure_paths():
+    global ROOT, STATE, KIT, SSH, SWAP
+    ROOT = state_root(Path("/etc"))
+    KIT = ROOT.name
+    STATE = ROOT / "state.json"
+    SSH = Path(f"/etc/ssh/sshd_config.d/00-{KIT}.conf")
+    SWAP = Path(f"/{KIT}.swap")
+
+
+def load():
+    return json.loads(STATE.read_text()) if STATE.exists() else {"protocols": []}
+
+
+def lock():
+    """Serialize changes. Reads don't lock because state is replaced atomically."""
+    handle = (ROOT / "lock").open("a")
+    for _ in range(50):
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Finish or roll back even if the SSH session drops.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            return handle
+        except BlockingIOError:
+            time.sleep(0.2)
+    raise ValueError("Another Outpost command is making changes. Try again when it finishes.")
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("action", nargs="?")
+    parser = argparse.ArgumentParser(description="Outpost — provision and manage a Linux server")
+    parser.add_argument("action", nargs="?", help="setup, finalize-ssh, check, add, revoke, qr, refresh or remove")
     parser.add_argument("value", nargs="?")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
@@ -1211,18 +1364,23 @@ def main():
         DEBIAN_FRONTEND="noninteractive",
         PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     )
+    configure_paths()
     ROOT.mkdir(mode=0o700, exist_ok=True)
     ROOT.chmod(0o700)
-    lock = (ROOT / "lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    s = json.loads(STATE.read_text()) if STATE.exists() else {"protocols": []}
+    # sshd -t needs this directory. Socket-activated hosts may not have it yet.
+    Path("/run/sshd").mkdir(exist_ok=True)
+    s = load()
     action, value = args.action, args.value
     if args.config:
         require(
             not action and args.config.stat().st_mode & 0o077 == 0, "Use --config alone with chmod 600"
         )
         c = json.loads(args.config.read_text())
-        require("ssh" not in c or c.get("password"), "Provide sudo password in private config")
+        held = lock()
+        s = load()
+        require(
+            "ssh" not in c or s.get("ssh") or c.get("password"), "Provide sudo password in private config"
+        )
         apply(s, c, distro, code)
         return
     if not action:
@@ -1231,10 +1389,44 @@ def main():
             input("setup / finalize-ssh / add / revoke / qr / refresh / check / remove [setup]: ")
             or "setup"
         )
+    if action == "check":
+        check(s)
+        return
     if action == "fleet":
-        fleet(s)
-    elif action == "setup":
-        apply(s, prompt(s), distro, code)
+        signal.alarm(15)  # Drop idle connections.
+        request = json.loads(sys.stdin.buffer.readline(1024))
+        signal.alarm(0)
+        if request["action"] != "status":
+            held = lock()
+            s = load()
+        fleet(s, request)
+        return
+    if action == "setup":
+        c = prompt(s)
+    elif action == "remove":
+        value = value or input(
+            "Remove proxy (all credentials), vision, hy2, xreality, vless, trojan, ss, warp, tailscale features, swap or monitor: "
+        )
+    elif action in ("add", "revoke", "refresh", "qr"):
+        require(s["protocols"], "No proxy installed")
+        if action == "add":
+            value = int(value or input("Number to add: "))
+        elif action != "refresh":
+            value = value or input("Credential name: ")
+            require(value in s["users"], "Unknown credential. Users: " + " ".join(s["users"]))
+        if action == "qr":
+            for link in links(s, value):
+                print(link, flush=True)
+                run("qrencode", "-t", "ANSIUTF8", data=link)
+            return
+    elif action != "finalize-ssh":
+        parser.error("Unknown action")
+
+    # Answer prompts first so an idle menu never blocks other commands.
+    held = lock()  # noqa: F841 - released on exit
+    require(load() == s, "Settings changed in another session. Run the command again.")
+    if action == "setup":
+        apply(s, c, distro, code)
     elif action == "finalize-ssh":
         require(
             s.get("ssh")
@@ -1245,37 +1437,24 @@ def main():
         ssh(s, True)
         save(s)
         firewall(s)
-    elif action == "check":
-        check(s)
     elif action == "remove":
-        remove(
-            s,
-            value
-            or input(
-                "Remove proxy (all credentials), vision, hy2, xreality, vless, trojan, ss, warp, tailscale features, swap or monitor: "
-            ),
-        )
-    elif action in ("add", "revoke", "refresh", "qr"):
-        require(s["protocols"], "No proxy installed")
+        remove(s, value)
+    else:
         if action == "add":
-            add(s, int(value or input("Number to add: ")))
-        if action in ("revoke", "qr"):
-            name = value or input("Credential name: ")
-            if action == "qr":
-                for link in links(s, name):
-                    print(link, flush=True)
-                    run("qrencode", "-t", "ANSIUTF8", data=link)
-                return
+            add(s, value)
+        elif action == "revoke":
             require(len(s["users"]) > 1, "Use remove proxy to revoke all")
-            del s["users"][name]
+            del s["users"][value]
         proxy(s)
         firewall(s)
-    else:
-        parser.error("Unknown action")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    except KeyError as error:
+        sys.exit(f"Missing setting: {error}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Cancelled")
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

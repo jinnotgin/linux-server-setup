@@ -3,7 +3,9 @@ const escapeHTML = (value) =>
   String(value).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 const statusOf = (n) =>
   !n.online
-    ? "Offline"
+    ? n.checking
+      ? "Checking"
+      : "Offline"
     : Object.values(n.services).includes(false) ||
         n.conflicts?.length ||
         (n.network?.tail && !["Unmanaged","Running"].includes(n.network.tail))
@@ -24,10 +26,12 @@ const metric = (title, value, caption) =>
   caption +
   "</small></article>";
 let nodes = [],
-  loading = false,
+  loading = null,
+  retry,
   busy = false,
   selected;
 function render() {
+  const focused = document.activeElement?.dataset.node;
   const active = nodes.filter((n) => n.online);
   const sum = (fn) => active.reduce((a, n) => a + fn(n), 0);
   const healthy = sum((n) => Number(statusOf(n) === "Healthy"));
@@ -44,7 +48,7 @@ function render() {
         healthy +
         " degraded · " +
         (nodes.length - active.length) +
-        " offline",
+        " unreachable",
     ) +
     metric(
       "Memory used",
@@ -93,7 +97,9 @@ function render() {
         "</small>" +
         "</td>" +
         (n.online
-          ? '<td><meter low="0" high="0.8" optimum="0.3" value="' +
+          ? '<td><meter aria-label="Memory used on ' +
+            escapeHTML(n.name) +
+            '" low="0" high="0.8" optimum="0.3" value="' +
             Number(n.used / n.total) +
             '"></meter><small>' +
             Number(n.used) +
@@ -109,15 +115,25 @@ function render() {
           : "<td>—</td>".repeat(4)) +
         '<td><button data-node="' +
         escapeHTML(n.name) +
+        '" aria-label="' +
+        (n.online ? "Manage " : "Details for ") +
+        escapeHTML(n.name) +
         '">' +
         (n.online ? "Manage" : "Details") +
         " ›</button></td></tr>",
     )
     .join("");
+  if (focused)
+    [...document.querySelectorAll("[data-node]")]
+      .find((b) => b.dataset.node === focused)
+      ?.focus();
 }
-async function load() {
-  if (loading) return;
-  loading = $("#refresh").disabled = true;
+function load() {
+  return (loading ??= fetchNodes().finally(() => (loading = null)));
+}
+async function fetchNodes() {
+  clearTimeout(retry);
+  $("#refresh").disabled = true;
   try {
     const r = await fetch("/api/nodes");
     if (!r.ok) throw Error();
@@ -128,22 +144,23 @@ async function load() {
       : "Tailnet · Live";
     $("#stamp").textContent = "Updated " + new Date().toLocaleTimeString();
     render();
+    if (nodes.some((n) => n.checking)) retry = setTimeout(autoLoad, 3000);
   } catch {
     $("#stamp").textContent = "Refresh failed. Data may be stale.";
   } finally {
-    loading = $("#refresh").disabled = false;
+    $("#refresh").disabled = false;
   }
 }
 function networkDetails(n, row) {
   const net = n.network;
   if (!net)
-    return "<p>Network inventory unavailable. Update Server Kit on this host.</p>";
+    return "<p>Network inventory unavailable. Update Outpost on this host.</p>";
   return (
     "<h3>Network · " +
     escapeHTML(net.mode.toUpperCase()) +
     "</h3>" +
     row("Endpoint", net.public || "—") +
-    row("Tailnet", net.tail) + (net.tailSSH==null?"":row("Tailscale SSH",net.tailSSH?"Enabled":"Disabled")) +
+    row("Tailnet", net.tail || "Unknown") + (net.tailSSH==null?"":row("Tailscale SSH",net.tailSSH?"Enabled":"Disabled")) +
     row("Global IPv6 address", net.ipv6 ? "Present" : "None") +
     row(
       "UDP forwarding",
@@ -178,7 +195,9 @@ function details() {
   $("#details").innerHTML =
     row(n.region, n.ip) +
     (!n.online
-      ? "<p>SSH unavailable. Check the node, host key and tailnet access.</p>"
+      ? n.checking
+        ? "<p>Still waiting for this server to answer.</p>"
+        : "<p>SSH unavailable. Check the node, host key and tailnet access.</p>"
       : row("Load · 1 min", n.load) +
         row("WARP", n.warp) +
         networkDetails(n, row) +
@@ -207,11 +226,11 @@ function details() {
               .join("")));
 }
 $("tbody").onclick = (e) => {
-  if (!e.target.dataset.node || busy || loading) return;
+  if (!e.target.dataset.node || busy) return;
   selected = e.target.dataset.node;
   details();
   $("#message").textContent =
-    "Retrieve QR codes on the server with server-kit qr.";
+    "Retrieve QR codes on the server with outpost qr.";
   $("dialog").showModal();
 };
 $("#details").onclick = async (e) => {
@@ -245,6 +264,7 @@ $("#details").onclick = async (e) => {
     $("#message").textContent =
       "Could not confirm change. Check the server before retrying.";
   }
+  if (loading) await loading;
   await load();
   details();
   busy = false;
@@ -252,7 +272,8 @@ $("#details").onclick = async (e) => {
 $("#close").onclick = () => $("dialog").close();
 $("#refresh").onclick = load;
 $("#search").oninput = $("#filter").onchange = render;
-setInterval(() => {
+function autoLoad() {
   if (!$("dialog").open && !busy) load();
-}, 60000);
+}
+setInterval(autoLoad, 60000);
 load();

@@ -4,7 +4,6 @@ import json
 import socketserver
 import ssl
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -156,7 +155,11 @@ finally:
     server.terminate()
     server.wait()
 v.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/tmp/test")
-v.admin({"admin": "demo", "public_key": Path("/tmp/test.pub").read_text(), "password": "mockpass"})
+state = {"protocols": []}
+v.STATE = Path("/tmp/admin.json")
+account = {"admin": "demo", "public_key": Path("/tmp/test.pub").read_text(), "password": "mockpass"}
+v.admin(account, state)
+v.admin(account, state)  # A rerun after a later failure resumes the same account.
 assert "sudo" in v.out("id", "demo")
 v.active = lambda unit: False
 real_run = v.run
@@ -249,7 +252,7 @@ commands = []
 def inventory(*args, **kwargs):
     commands.append(args)
     if args[:3] == ("ufw", "show", "added"):
-        return "ufw allow 22/tcp comment 'server-kit'\nufw allow 8080/tcp\nufw allow 2222/tcp"
+        return "ufw allow 22/tcp comment 'outpost'\nufw allow 8080/tcp\nufw allow 2222/tcp"
 
 
 v.run = inventory
@@ -267,9 +270,8 @@ assert v.STATE.stat().st_mode & 0o777 == 0o600
 
 
 def fleet_call(action, **fields):
-    sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps(dict(action=action, **fields)).encode()))
     with contextlib.redirect_stdout(io.StringIO()) as output:
-        v.fleet(s)
+        v.fleet(s, dict(action=action, **fields))
     return output.getvalue()
 
 

@@ -3,19 +3,25 @@
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import hmac
 import ipaddress
 import json
 import logging
+import math
 import re
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=32)
 lock = threading.Lock()
+jobs_lock = threading.Lock()
+jobs = {}
+WAIT = 4  # Seconds to wait before showing slow servers as still checking.
 demo = {}
 for i, (name, region, total, used) in enumerate(
     [
@@ -52,8 +58,59 @@ for i, (name, region, total, used) in enumerate(
     )
 
 
+def collect():
+    """Return finished checks. A slow server keeps running without delaying others."""
+    with jobs_lock:
+        for name in nodes:
+            job, started = jobs.get(name, (None, 0))
+            # Reuse a check in progress or a late result, but never an old one.
+            if not job or (job.done() and time.monotonic() - started > 30):
+                jobs[name] = (pool.submit(status, name), time.monotonic())
+        batch = {name: job for name, (job, _) in jobs.items()}
+    concurrent.futures.wait(batch.values(), timeout=WAIT)
+    results = []
+    for name, job in batch.items():
+        if job.done():
+            results.append(dict(job.result()))
+            with jobs_lock:
+                if jobs.get(name, (None,))[0] is job:
+                    del jobs[name]
+        else:
+            node = nodes[name]
+            results.append(
+                dict(name=name, region=node["region"], ip=node["ip"], online=False, checking=True)
+            )
+    return results
+
+
+def clean(data):
+    """Accept only the expected fields. A compromised server controls this input."""
+
+    def text(value):
+        return isinstance(value, str) and len(value) <= 200
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e12
+
+    fields = ("used", "total", "disk", "load", "uptime")
+    if not (
+        isinstance(data, dict)
+        and all(number(data.get(k)) for k in fields)
+        and data["total"] > 0
+        and isinstance(data.get("users"), list)
+        and all(text(u) and re.fullmatch(r"user[0-9]+", u) for u in data["users"])
+        and isinstance(data.get("protocols"), list)
+        and all(map(text, data["protocols"]))
+        and isinstance(data.get("services"), dict)
+        and all(text(k) and type(v) is bool for k, v in data["services"].items())
+        and text(data.get("warp"))
+    ):
+        raise ValueError("Unexpected status")
+    return {k: data[k] for k in (*fields, "users", "protocols", "services", "warp", "network") if k in data}
+
+
 def inventory():
-    results = list(pool.map(status, nodes))
+    results = collect()
     claims = {}
     for node in results:
         node["conflicts"] = []
@@ -65,10 +122,16 @@ def inventory():
                     or not isinstance(net["public"], str)
                     or not isinstance(net["rows"], list)
                     or not isinstance(net["free"], dict)
+                    or not isinstance(net.get("tail", ""), str)
                 ):
                     raise ValueError()
                 for service, kind, a, b in net["rows"]:
-                    if kind not in ("tcp", "udp") or type(a) != int or type(b) != int:
+                    if (
+                        not isinstance(service, str)
+                        or kind not in ("tcp", "udp")
+                        or type(a) is not int
+                        or type(b) is not int
+                    ):
                         raise ValueError()
                 if not all(isinstance(items, list) for items in net["free"].values()):
                     raise ValueError()
@@ -90,6 +153,31 @@ def inventory():
     return results
 
 
+def exchange(command, request, timeout, limit=256 * 1024):
+    """Run a command with bounded time and output."""
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as process:
+
+        def stop():
+            # Local sudo runs as root, so this account may not signal it.
+            with contextlib.suppress(PermissionError):
+                process.kill()
+
+        timer = threading.Timer(timeout, stop)
+        timer.start()
+        try:
+            process.stdin.write(request.encode())
+            process.stdin.close()
+            reply = process.stdout.read(limit + 1)
+            if len(reply) > limit or process.wait():
+                raise ValueError("Command failed")
+            return reply.decode().strip()
+        finally:
+            timer.cancel()
+            stop()
+
+
 def remote(name, request):
     node = nodes[name]
     action = request["action"]
@@ -106,31 +194,25 @@ def remote(name, request):
             if action == "refresh":
                 node["services"]["vps-proxy"] = True
             return dict(node, name=name, online=True)
-    reply = subprocess.run(
-        [
-            "ssh",
-            "-F",
-            "/dev/null",
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
-            "-oIdentitiesOnly=yes",
-            "-oConnectTimeout=5",
-            "-i",
-            str(args.key),
-            "-p",
-            str(node["port"]),
-            "fleet@" + node["ip"],
-            "sudo -n /usr/local/sbin/server-kit fleet",
-        ],
-        input=json.dumps(request) + "\n",
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=20,
-        check=True,
-    ).stdout.strip()
+    outpost = ["sudo", "-n", "/usr/local/sbin/outpost", "fleet"]
+    command = outpost if node.get("local") else [
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-oIdentitiesOnly=yes",
+        "-oConnectTimeout=5",
+        "-i",
+        str(args.key),
+        "-p",
+        str(node.get("port")),
+        "fleet@" + node["ip"],
+        " ".join(outpost),
+    ]
+    reply = exchange(command, json.dumps(request) + "\n", 12 if action == "status" else 40)
     if action == "status":
-        return dict(json.loads(reply), name=name, ip=node["ip"], region=node["region"], online=True)
+        return dict(clean(json.loads(reply)), name=name, ip=node["ip"], region=node["region"], online=True)
     if not reply.endswith("DONE"):
         raise ValueError()
     return {"ok": True}
@@ -139,7 +221,7 @@ def remote(name, request):
 def status(name):
     try:
         return remote(name, {"action": "status"})
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except Exception:  # Any malformed reply affects only its own row.
         return dict(name=name, region=nodes[name]["region"], ip=nodes[name]["ip"], online=False)
 
 
@@ -148,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(code)
         if code == 401:
-            self.send_header("WWW-Authenticate", 'Basic realm="Server Kit"')
+            self.send_header("WWW-Authenticate", 'Basic realm="Outpost"')
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header(
@@ -209,6 +291,8 @@ class Handler(BaseHTTPRequestHandler):
                 command["user"] = req["user"]
             logging.info("requested %s %s %s", name, action, command.get("user", ""))
             remote(name, command)
+            with jobs_lock:
+                jobs.pop(name, None)  # Discard a check that began before the change.
             logging.info("completed %s %s", name, action)
             self.respond(200, {"ok": True})
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
@@ -226,21 +310,27 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     nodes = demo
     if not args.demo:
-        for path in (args.password, args.key):
+        nodes = json.loads(args.inventory.read_text())
+        remotes = any(not node.get("local") for node in nodes.values())
+        for path in (args.password, args.key) if remotes else (args.password,):
             if path.stat().st_mode & 0o077:
                 parser.error("Private files require mode 600")
         password = args.password.read_bytes().strip()
         if len(password) < 20:
             parser.error("Use a random password of at least 20 characters")
         auth = b"Basic " + base64.b64encode(b"admin:" + password)
-        nodes = json.loads(args.inventory.read_text())
         for name, node in nodes.items():
+            valid = re.fullmatch(r"[a-zA-Z0-9._-]{1,48}", name) and isinstance(node["region"], str)
+            if node.get("local"):
+                if not valid or node["local"] is not True or {"ip", "port"} & set(node):
+                    parser.error("A local entry needs only region and local")
+                node["ip"] = "This server"
+                continue
             if not (
-                re.fullmatch(r"[a-zA-Z0-9._-]{1,48}", name)
+                valid
                 and ipaddress.ip_address(node["ip"]) in ipaddress.ip_network("100.64.0.0/10")
                 and type(node["port"]) is int
                 and 1 <= node["port"] <= 65535
-                and isinstance(node["region"], str)
             ):
                 parser.error("Invalid tailnet inventory entry")
     print(f"Open http://127.0.0.1:{args.port}", flush=True)

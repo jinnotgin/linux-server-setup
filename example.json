@@ -3,6 +3,5 @@
   "update": true,
   "firewall": true,
   "tailscale": false,
-  "monitor": true,
-  "heartbeat": ""
+  "monitor": true
 }

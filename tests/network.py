@@ -11,6 +11,75 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import setup as kit
 
 
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        self.host = {"protocols": []}
+        self.results = {
+            "systemctl": "netdata.service enabled\nxray.service enabled\nwarp-svc.service enabled",
+            "sshd": "port 2223\npasswordauthentication no",
+            "tailscale": '{"BackendState": "Running"}',
+            "nft": "table inet filter {}",
+        }
+        for mock in [
+            patch.object(kit, "probe", side_effect=lambda cmd, *args: self.results.get(cmd, "")),
+            patch.object(kit.shutil, "which", side_effect=lambda cmd: cmd in self.results),
+            patch.object(Path, "exists", return_value=False),
+            patch.object(Path, "read_text", return_value="Filename Type\n/dev/sda partition"),
+        ]:
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_keep_external_by_default(self):
+        questions = []
+
+        def answer(question):
+            questions.append(question)
+            return "y" if question.startswith("Apply") else ""
+
+        with patch("builtins.input", answer), patch("builtins.print") as output:
+            config = kit.prompt(self.host)
+        self.assertEqual(self.host, {"protocols": []})
+        self.assertEqual(config, dict(network={"mode": "dedicated"}, swap=False, update=False,
+                                      auto_update=True, firewall=False, tailscale=False))
+        self.assertFalse(any(q.startswith("External ") for q in questions))
+        self.assertIn("SSH port 2223", str(output.call_args_list))
+        self.assertIn("connected", str(output.call_args_list))
+
+    def test_review_only_enables_selected_component(self):
+        def answer(question):
+            return "y" if question.startswith(("Review", "External tailscale", "Apply")) else ""
+
+        with patch("builtins.input", answer):
+            config = kit.prompt(self.host)
+        self.assertTrue(config["tailscale"])
+        self.assertFalse(config["firewall"])
+        self.assertNotIn("ssh", config)
+        self.assertNotIn("monitor", config)
+
+    def test_ownership_and_external_gateway(self):
+        self.host.update(ssh=2223, firewall=True, tailscale=True, protocols=["vision"],
+                         monitor=True, warp=True, warp_port=40002)
+        external, _ = kit.inventory(self.host)
+        self.assertEqual(external, {"swap", "warp"})
+        self.host.pop("warp_port")
+        self.assertEqual(kit.inventory(self.host)[0], {"swap"})
+
+    def test_inactive_swap_and_iptables(self):
+        self.results = {"iptables": "-P INPUT DROP"}
+        with patch.object(Path, "read_text", return_value="/dev/sda none swap sw 0 0"):
+            self.assertEqual(kit.inventory(self.host)[0], {"swap", "firewall"})
+
+    def test_port_conflict_is_transport_specific(self):
+        planned = {"protocols": ["hy2"]}
+        with patch.object(kit.shutil, "which", return_value="ss"), patch.object(
+            kit, "out", return_value="udp UNCONN 0 0 [::]:8443 [::]:*"
+        ):
+            with self.assertRaisesRegex(ValueError, "8443/udp"):
+                kit.check_proxy_ports(self.host, planned)
+            kit.check_proxy_ports(self.host, {"protocols": ["vless"]})
+            kit.check_proxy_ports(planned, planned)
+
+
 class Install(unittest.TestCase):
     def setUp(self):
         memory = patch.object(Path, "read_text", return_value="MemTotal: 524288 kB")
@@ -66,6 +135,22 @@ class Install(unittest.TestCase):
 
     def install(self):
         kit.apply(self.host, self.config, "debian", "bookworm")
+
+    def test_skipped_components_stay_unmanaged(self):
+        external = {"ssh", "firewall", "tailscale", "monitor", "swap", "warp", "proxy"}
+        with patch.object(kit, "inventory", return_value=(external, False)), patch(
+            "builtins.input", side_effect=lambda q: "y" if q.startswith("Apply") else ""
+        ):
+            self.config = kit.prompt(self.host)
+        self.install()
+        self.assertFalse(any(self.host.get(key) for key in external))
+        self.assertFalse(self.host["protocols"])
+        for cmd in self.commands:
+            self.assertNotIn(cmd[0], {"ufw", "tailscale", "warp-cli", "swapon"})
+            self.assertNotIn("upgrade", cmd)
+        for component in ("tailscale", "monitor", "warp", "proxy"):
+            with self.assertRaises(ValueError):
+                kit.remove(self.host, component)
 
     def test_install_and_rerun(self):
         self.install()

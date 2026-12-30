@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Outpost manager for fresh Debian and Ubuntu hosts."""
+"""Outpost manager for Debian and Ubuntu hosts."""
 
 import argparse
 import base64
@@ -1101,8 +1101,108 @@ def default_protocols(net, ipv6=None):
     return [p for p in ("vless", "hy2") if ipv6 or net.get("mode") != "nat" or net.get(transports(p)[0])]
 
 
+def probe(*args):
+    """Best-effort local inventory. Never print raw command output."""
+    if not shutil.which(args[0]):
+        return ""
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=4, errors="replace"
+        )
+        return result.stdout if not result.returncode else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def inventory(s):
+    """Return ownership and evidence separately from persistent settings."""
+    units = set(re.findall(
+        r"^(\S+\.(?:service|timer))\s", probe("systemctl", "list-unit-files", "--no-legend"), re.M
+    ))
+    fstab = FSTAB.read_text()
+    managed_swap = f"{SWAP} none swap sw 0 0 # {KIT}" in fstab.splitlines()
+    managed = dict(
+        ssh=s.get("ssh"), firewall=s.get("firewall"), tailscale=s.get("tailscale"),
+        swap=managed_swap, proxy=s["protocols"], monitor=s.get("monitor"),
+        warp=s.get("warp") and "warp_port" not in s,
+    )
+    found = {}
+    if shutil.which("sshd") or SSH.exists() or units & {"ssh.service", "sshd.service"}:
+        settings = probe("sshd", "-T")
+        ports = re.findall(r"^port (\d+)$", settings, re.M)
+        found["ssh"] = "sshd installed"
+        if ports:
+            found["ssh"] = "SSH port " + ", ".join(ports)
+            if "passwordauthentication no" in settings.splitlines():
+                found["ssh"] += ", password authentication disabled"
+    if len(SWAPS.read_text().splitlines()) > 1:
+        found["swap"] = "active"
+    elif re.search(r"^[ \t]*[^#\s]+\s+\S+\s+swap\s", fstab, re.M) or SWAP.exists():
+        found["swap"] = "configured but inactive"
+    if probe("ufw", "status").startswith("Status: active"):
+        found["firewall"] = "UFW active"
+    elif probe("nft", "list", "ruleset").strip():
+        found["firewall"] = "nftables ruleset"
+    elif any(re.search(r"^(-A |-P \S+ (?!ACCEPT))", probe(cmd, "-S"), re.M)
+             for cmd in ("iptables", "ip6tables")):
+        found["firewall"] = "iptables rules"
+    if shutil.which("tailscale") or "tailscaled.service" in units:
+        running = re.search(r'"BackendState"\s*:\s*"Running"', probe("tailscale", "status", "--json"))
+        found["tailscale"] = "connected" if running else "installed"
+    if s.get("warp_port"):
+        found["warp"] = f"gateway configured on {s['warp_port']}"
+    elif shutil.which("warp-cli") or "warp-svc.service" in units:
+        found["warp"] = "WARP client installed"
+    elif re.search(r":40001\s", probe("ss", "-Hlnt", "sport", "=", "40001")):
+        found["warp"] = "port 40001 occupied, gateway unverified"
+    if BIN.exists() or shutil.which("xray") or units & {"xray.service", "vps-proxy.service"}:
+        found["proxy"] = "Xray installation"
+    monitors = units & {
+        "vps-health.timer", "vps-health.service", "monit.service", "netdata.service",
+        "prometheus-node-exporter.service", "zabbix-agent.service", "zabbix-agent2.service",
+    }
+    if monitors:
+        found["monitor"] = ", ".join(sorted(monitors))
+    external = set()
+    for name, owned in managed.items():
+        status = "Managed" if owned else "Missing"
+        if not owned and name in found:
+            external.add(name)
+            status = "External"
+        print(f"{name:12} {status:9} {found.get(name, '')}".rstrip())
+    return external, bool(managed_swap)
+
+
+def check_proxy_ports(s, planned):
+    def ports(state):
+        return {(t, port) for proto, port, _, _ in proxy_listeners(state) for t in transports(proto)}
+
+    new = ports(planned) - ports(s)
+    if not new or not shutil.which("ss"):
+        return
+    for line in out("ss", "-Hlnut").splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[0] in ("tcp", "udp"):
+            port = fields[4].rsplit(":", 1)[-1]
+            if port.isdigit():
+                require((fields[0], int(port)) not in new, f"Proxy port busy: {port}/{fields[0]}")
+
+
 def prompt(s):
-    c = {"update": yes("Upgrade installed packages?", True), "swap": yes("Add swap if missing?", True)}
+    external, managed_swap = inventory(s)
+    if external:
+        print("External components stay unmanaged unless you opt in. Open required ports yourself on external firewalls.")
+
+    review = external - {"swap"} and yes("Review external components individually?")
+
+    def select(name, question, default=False):
+        if name in external:
+            return bool(review) and yes(f"External {name}. {question}")
+        return yes(question, default)
+
+    c = {"update": yes("Upgrade installed packages?", not external), "swap": False}
+    if not managed_swap and "swap" not in external:
+        c["swap"] = yes("Add swap if missing?", True)
     c["auto_update"] = yes(
         "Install signed Outpost releases from GitHub automatically?", s.get("auto_update", True)
     )
@@ -1121,7 +1221,7 @@ def prompt(s):
             print("Exclude SSH. Enter comma-separated forwards e.g. 35023-35027:2000 or 35023. Blank = none.")
             net.update(tcp=input("TCP: "), udp=input("UDP: "))
         c["network"] = net
-    if not s.get("ssh") and yes("Create sudo admin and stage key-only SSH?", True):
+    if not s.get("ssh") and select("ssh", "Create sudo admin and stage key-only SSH?", True):
         c.update(
             admin=input("New admin name: ").strip(),
             public_key=input("SSH public key: "),
@@ -1131,9 +1231,9 @@ def prompt(s):
             else int(input("New SSH port [2222]: ") or 2222),
         )
     if not s.get("firewall"):
-        c["firewall"] = yes("Enable UFW with inbound deny on this fresh server?", True)
+        c["firewall"] = select("firewall", "Enable UFW with inbound deny?", bool(s.get("ssh") or c.get("ssh")))
     if not s.get("tailscale"):
-        c["tailscale"] = yes("Enable Tailscale?")
+        c["tailscale"] = select("tailscale", "Enable and manage Tailscale?")
     if s.get("tailscale") or c.get("tailscale"):
         c["tailscale_ssh"] = yes(
             "Use Tailscale SSH on port 22? Choose no for dashboard OpenSSH on 22.",
@@ -1147,7 +1247,7 @@ def prompt(s):
             else 0
         )
         c["network"] = net
-    if yes("Configure proxy services?"):
+    if select("proxy", "Configure Outpost proxy services?"):
         ram = int(Path("/proc/meminfo").read_text().split()[1]) // 1024
         if net.get("mode") == "nat":
             address = input("Additional local IPv6 for XHTTP and Hysteria [skip]: ").strip()
@@ -1183,11 +1283,12 @@ def prompt(s):
         if yes("Use an existing local WARP SOCKS5 gateway with UDP?", bool(s.get("warp_port"))):
             c.update(warp=True, warp_port=int(input("Loopback gateway port: ")))
         else:
-            c["warp"] = yes(
+            c["warp"] = select(
+                "warp",
                 "Add WARP TCP profiles and accept Cloudflare terms? (dedicated client only)",
                 s.get("warp", False),
             )
-    if not s.get("monitor") and yes("Check services every 20 minutes?", True):
+    if not s.get("monitor") and select("monitor", "Check services every 20 minutes?", True):
         c.update(monitor=True, heartbeat=input("HTTPS success heartbeat URL (blank for journal only): "))
     require(yes("Apply selected changes?"), "Cancelled")
     return c
@@ -1337,6 +1438,16 @@ def apply(s, c, distro, codename):
             planned.pop(key, None)
         planned.update(warp=c.get("warp", False), warp_port=c.get("warp_port", 40001))
     mapping = allocate(planned)
+    if c.get("protocols"):
+        if not s["protocols"]:
+            require(not BIN.exists() and not (UNITS / "vps-proxy.service").exists(),
+                    "Unmanaged vps-proxy installation. Inspect it before configuring proxies.")
+        check_proxy_ports(s, dict(planned, mapping=mapping))
+    if "ssh" in c and SSH.exists() and not s.get("ssh"):
+        raise ValueError(f"Unmanaged SSH configuration at {SSH}. Inspect it before configuring SSH.")
+    if c.get("monitor") and not s.get("monitor"):
+        require(not any((UNITS / f"vps-health.{suffix}").exists() for suffix in ("timer", "service")),
+                "Unmanaged vps-health unit. Inspect it before enabling monitoring.")
     if s["protocols"] and "protocols" not in c:
         require(mapping == s.get("mapping", {}), "Relay port is in use by a proxy. Reselect protocols")
     if not s["protocols"] or "protocols" not in c:

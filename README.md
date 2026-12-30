@@ -34,7 +34,7 @@ Set up, secure and manage Linux servers from one place: hardened SSH, firewall, 
    sudo outpost
    ```
 
-4. From a second terminal, log in with the new account and close the old access:
+4. If you created a new SSH admin, log in from a second terminal and close the old access:
 
    ```sh
    ssh -p 2222 ops@your-server
@@ -42,6 +42,16 @@ Set up, secure and manage Linux servers from one place: hardened SSH, firewall, 
    ```
 
 5. Check that another fresh login works before closing the original session.
+
+### Servers already in use
+
+The wizard labels each component **Managed** (recorded by Outpost), **External** (detected on the host) or **Missing** (no evidence found). Press Enter at `Review external components individually?` to skip them. Answer `y` to choose which ones to configure. Each external choice defaults to no. Existing swap is always left alone.
+
+Even a stock SSH server counts as external. To stage a new admin on a fresh VPS, choose review and opt into SSH. If you keep an external firewall, open the required ports yourself. Package upgrades default to off when external components are detected.
+
+Detection is best effort. It checks SSH settings, swap, firewall rules, Tailscale, WARP, Xray and common monitoring units. Custom installations may be missed. A listener on port 40001 alone does not verify a WARP gateway. Outpost checks a gateway when you choose to reuse it. When `ss` is available, setup checks new proxy ports for conflicts across all local addresses.
+
+Discovery alone never adds a component to Outpost’s managed state. The wizard’s skip choices do not apply to `--config`. Review the fields in your JSON before running unattended setup.
 
 ## Commands
 

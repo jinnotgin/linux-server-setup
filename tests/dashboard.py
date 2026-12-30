@@ -53,6 +53,7 @@ esac
     fake.chmod(0o700)
     sudo = root / "sudo"
     sudo.write_text(f"""#!/bin/sh
+read -r request
 [ "$*" = "-n /usr/local/sbin/outpost fleet" ] && echo '{json.dumps(good_reply)}'
 """)
     sudo.chmod(0o700)
@@ -81,7 +82,7 @@ esac
         assert call({})[0] == 401
         fleet = {n["name"]: n for n in call(auth)[1]["nodes"]}
         # Bad or slow servers stay isolated from the healthy one.
-        assert [name for name, n in fleet.items() if n["online"]] == ["sg1", "here"]
+        assert [name for name, n in fleet.items() if n["online"]] == ["sg1", "here"], fleet
         assert [name for name, n in fleet.items() if n.get("checking")] == ["slow"]
         assert fleet["sg1"]["users"] == ["user1"]
         cmd = json.dumps({"action": "add", "name": "sg1"})

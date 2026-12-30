@@ -68,15 +68,11 @@ esac
                     break
             except OSError:
                 time.sleep(0.025)
-        auth = {
-            "Authorization": "Basic " + base64.b64encode(b"admin:temporary-test-string-only").decode()
-        }
+        auth = {"Authorization": "Basic " + base64.b64encode(b"admin:temporary-test-string-only").decode()}
 
         def call(headers, body=None):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
-            conn.request(
-                "POST" if body else "GET", "/api/manage" if body else "/api/nodes", body, headers
-            )
+            conn.request("POST" if body else "GET", "/api/manage" if body else "/api/nodes", body, headers)
             r = conn.getresponse()
             result = r.status, json.loads(r.read())
             conn.close()

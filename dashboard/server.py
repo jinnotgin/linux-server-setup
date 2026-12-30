@@ -77,9 +77,7 @@ def collect():
                     del jobs[name]
         else:
             node = nodes[name]
-            results.append(
-                dict(name=name, region=node["region"], ip=node["ip"], online=False, checking=True)
-            )
+            results.append(dict(name=name, region=node["region"], ip=node["ip"], online=False, checking=True))
     return results
 
 
@@ -195,21 +193,25 @@ def remote(name, request):
                 node["services"]["vps-proxy"] = True
             return dict(node, name=name, online=True)
     outpost = ["sudo", "-n", "/usr/local/sbin/outpost", "fleet"]
-    command = outpost if node.get("local") else [
-        "ssh",
-        "-F",
-        "/dev/null",
-        "-oBatchMode=yes",
-        "-oStrictHostKeyChecking=yes",
-        "-oIdentitiesOnly=yes",
-        "-oConnectTimeout=5",
-        "-i",
-        str(args.key),
-        "-p",
-        str(node.get("port")),
-        "fleet@" + node["ip"],
-        " ".join(outpost),
-    ]
+    command = (
+        outpost
+        if node.get("local")
+        else [
+            "ssh",
+            "-F",
+            "/dev/null",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oIdentitiesOnly=yes",
+            "-oConnectTimeout=5",
+            "-i",
+            str(args.key),
+            "-p",
+            str(node.get("port")),
+            "fleet@" + node["ip"],
+            " ".join(outpost),
+        ]
+    )
     reply = exchange(command, json.dumps(request) + "\n", 12 if action == "status" else 40)
     if action == "status":
         return dict(clean(json.loads(reply)), name=name, ip=node["ip"], region=node["region"], online=True)
@@ -245,9 +247,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}:
             self.respond(403, {})
             return False
-        if not args.demo and not hmac.compare_digest(
-            self.headers.get("Authorization", "").encode(), auth
-        ):
+        if not args.demo and not hmac.compare_digest(self.headers.get("Authorization", "").encode(), auth):
             self.respond(401, {})
             return False
         return True

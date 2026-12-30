@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 image=$(docker build -q --build-arg BASE="${BASE:-debian:bookworm-slim}" -f tests/Dockerfile .)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; docker image rm "$image" >/dev/null 2>&1 || true' EXIT
 arch=$(docker run --rm "$image" dpkg --print-architecture)
 read_build() {
   python3 -B -c "import setup; print(setup.BUILDS['$arch'][$1])"

@@ -122,9 +122,7 @@ def swap():
     if len(SWAPS.read_text().splitlines()) > 1:
         return
     fstab = FSTAB
-    require(
-        not SWAP.exists() and str(SWAP) not in fstab.read_text(), "Inspect inactive Outpost swap first"
-    )
+    require(not SWAP.exists() and str(SWAP) not in fstab.read_text(), "Inspect inactive Outpost swap first")
     require(shutil.disk_usage("/").free > 1536 * 1024**2, "Need 1.5 GiB free for swap and packages")
     SWAP.touch(mode=0o600, exist_ok=False)
     try:
@@ -278,9 +276,7 @@ def firewall(s):
         return
     # Change only rules carrying our comment. Never delete a pre-existing allow.
     listing = out("ufw", "show", "added")
-    owned = set(
-        re.findall(rf"^ufw allow (\d+/(?:tcp|udp)) comment '?{KIT}'?\s*$", listing, re.MULTILINE)
-    )
+    owned = set(re.findall(rf"^ufw allow (\d+/(?:tcp|udp)) comment '?{KIT}'?\s*$", listing, re.MULTILINE))
     wanted = published(s)
     for port in sorted(wanted - owned):
         rule = re.search(rf"^ufw (\w+) {re.escape(port)}( |$)", listing, re.MULTILINE)
@@ -338,6 +334,8 @@ def ssh(s, lock=False):
     elif not nat(s) and port != 22:
         settings += "Port 22\n"
     keep22 = nat(s) or port == 22
+    # Upgrading OpenSSH on Ubuntu 24.04 stops ssh.service, which removes this directory.
+    Path("/run/sshd").mkdir(exist_ok=True)
     run("sshd", "-t")
     sock = active("ssh.socket")
     restarted = False
@@ -526,7 +524,7 @@ def config(s):
             outs.append({"protocol": "blackhole", "tag": "reject"})
         rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "reject"})
     return {
-        "log": {"loglevel": "warning"},
+        "log": {"loglevel": "warning", "access": "none"},  # Never record visited sites.
         "inbounds": inbounds,
         "outbounds": outs,
         "routing": {"rules": rules},
@@ -551,9 +549,7 @@ def links(s, name):
             auth = METHOD + ":" + quote(s["psk"] + ":" + auth, safe="")
             params = {}
         elif proto in REALITY:
-            params.update(
-                security="reality", sni=s["target"], fp="chrome", pbk=s["public"], sid=s["sid"]
-            )
+            params.update(security="reality", sni=s["target"], fp="chrome", pbk=s["public"], sid=s["sid"])
             if proto == "vision":
                 params.update(type="tcp", flow="xtls-rprx-vision")
         elif proto != "hy2":
@@ -732,10 +728,7 @@ def check(s):
             issues.append(service)
     if s.get("ssh") and f":{s['ssh']} " not in out("ss", "-Hlnpt"):
         issues.append("SSH port")
-    if (
-        s.get("tailscale")
-        and json.loads(out("tailscale", "status", "--json"))["BackendState"] != "Running"
-    ):
+    if s.get("tailscale") and json.loads(out("tailscale", "status", "--json"))["BackendState"] != "Running":
         issues.append("tailnet")
     if s.get("warp") and not warp_ok(s.get("warp_port", 40001)):
         issues.append("WARP")
@@ -815,7 +808,7 @@ def remove(s, what):
         s.pop("warp_udp", None)
         proxy(s)
         firewall(s)
-        if managed and subprocess.call(["warp-cli", "disconnect"]):
+        if managed and (not shutil.which("warp-cli") or subprocess.call(["warp-cli", "disconnect"])):
             print("Warning: WARP profiles removed, but warp-cli could not disconnect.", file=sys.stderr)
     elif what == "tailscale":
         require(s.get("tailscale"), "Tailscale not managed")
@@ -869,8 +862,7 @@ def prompt(s):
     net = s.get("network", {})
     if (not net and not s["protocols"]) or yes("Edit network settings?"):
         mode = (
-            input("Network: dedicated / nat / ipv6 / dual / tailscale [dedicated]: ").strip()
-            or "dedicated"
+            input("Network: dedicated / nat / ipv6 / dual / tailscale [dedicated]: ").strip() or "dedicated"
         )
         net = {"mode": mode}
         if mode == "nat":
@@ -879,9 +871,7 @@ def prompt(s):
                 ssh_external=int(input("External SSH port: ")),
                 ssh_internal=int(input("Existing internal SSH port [22]: ") or 22),
             )
-            print(
-                "Exclude SSH. Enter comma-separated forwards e.g. 35023-35027:2000 or 35023. Blank = none."
-            )
+            print("Exclude SSH. Enter comma-separated forwards e.g. 35023-35027:2000 or 35023. Blank = none.")
             net.update(tcp=input("TCP: "), udp=input("UDP: "))
         c["network"] = net
     if not s.get("ssh") and yes("Create sudo admin and stage key-only SSH?", True):
@@ -1015,11 +1005,11 @@ def apply(s, c, distro, codename):
         check_admin(c, s)
         require(mapped or ":22 " in out("ss", "-Hlnpt"), "Expected SSH on 22 before staging")
     if c.get("firewall") and not s.get("ssh"):
-        require(
-            mapped or ":22 " in out("ss", "-Hlnpt"), "Expected standard SSH port before enabling UFW"
-        )
+        require(mapped or ":22 " in out("ss", "-Hlnpt"), "Expected standard SSH port before enabling UFW")
     if c.get("heartbeat"):
         require(re.fullmatch(r"https://[a-zA-Z0-9./_?=&:%+-]+", c["heartbeat"]), "Invalid heartbeat")
+    count = c.get("count", 1)
+    require(type(count) is int and 1 <= count <= 500, "Choose 1–500 credentials")
     if "protocols" in c:
         p = c["protocols"]
         require(
@@ -1092,7 +1082,7 @@ def apply(s, c, distro, codename):
             print(f"Warning: continuing without swap. {error}", file=sys.stderr)
     apt_update()
     if c.get("update"):
-        apt_get("--no-remove", "upgrade")
+        apt_get("--no-remove", "--with-new-pkgs", "upgrade")
     apt("ca-certificates", "curl", "iproute2")
     guarded = bool(s.get("firewall") or c.get("firewall"))
     if c.get("firewall"):
@@ -1180,6 +1170,8 @@ def apply(s, c, distro, codename):
         s.update(monitor=True, heartbeat=c.get("heartbeat", s.get("heartbeat", "")))
     save(s)
     print("Setup complete.")
+    if Path("/run/reboot-required").exists():
+        print("Reboot when convenient to finish the package updates.")
 
 
 def network_report(s):
@@ -1206,8 +1198,7 @@ def network_report(s):
             free[t] = [
                 f"{a}→{b}"
                 for a, b in pool(net.get(t, "")).items()
-                if b not in reserved(s)[t]
-                and not any(k == t and (a == x or b == y) for _, k, x, y in rows)
+                if b not in reserved(s)[t] and not any(k == t and (a == x or b == y) for _, k, x, y in rows)
             ]
     tail = "Unmanaged"
     if s.get("tailscale"):
@@ -1247,8 +1238,7 @@ def fleet(s, request):
         print("DONE")
         return
     mem = {
-        line.split(":")[0]: int(line.split()[1])
-        for line in Path("/proc/meminfo").read_text().splitlines()
+        line.split(":")[0]: int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
     }
     disk = shutil.disk_usage("/")
     services = {
@@ -1341,7 +1331,9 @@ def lock():
 
 def main():
     parser = argparse.ArgumentParser(description="Outpost — provision and manage a Linux server")
-    parser.add_argument("action", nargs="?", help="setup, finalize-ssh, check, add, revoke, qr, refresh or remove")
+    parser.add_argument(
+        "action", nargs="?", help="setup, finalize-ssh, check, add, revoke, qr, refresh or remove"
+    )
     parser.add_argument("value", nargs="?")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
@@ -1372,9 +1364,7 @@ def main():
     s = load()
     action, value = args.action, args.value
     if args.config:
-        require(
-            not action and args.config.stat().st_mode & 0o077 == 0, "Use --config alone with chmod 600"
-        )
+        require(not action and args.config.stat().st_mode & 0o077 == 0, "Use --config alone with chmod 600")
         c = json.loads(args.config.read_text())
         held = lock()
         s = load()
@@ -1386,8 +1376,7 @@ def main():
     if not action:
         print("Enabled protocols:", *s["protocols"], "\nUsers:", *s.get("users", {}))
         action = (
-            input("setup / finalize-ssh / add / revoke / qr / refresh / check / remove [setup]: ")
-            or "setup"
+            input("setup / finalize-ssh / add / revoke / qr / refresh / check / remove [setup]: ") or "setup"
         )
     if action == "check":
         check(s)

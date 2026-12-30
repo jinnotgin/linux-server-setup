@@ -102,6 +102,7 @@ def install():
     sh(f"ssh-keygen -q -t ed25519 -N '' -f {KEY}")
     base = {
         "swap": True,
+        "update": True,
         "firewall": True,
         "monitor": True,
         "ssh": 2222,
@@ -128,6 +129,7 @@ def install():
     outpost(base, ok=False, key=f"{HERE}/other.pem")
     outpost(base, ok=False, admin="root")
     outpost(base, ok=False, password="has:colon")
+    outpost(base, ok=False, count=0)
     assert before == sh("cat /etc/fstab /etc/passwd; ls /etc/ssh/sshd_config.d")
     passed("mismatched certificate and invalid admin rejected before any change")
     bad = Path("/etc/ssh/sshd_config.d/00-a.conf")
@@ -137,7 +139,8 @@ def install():
     passed("existing sshd error stops setup before packages change")
     # An override makes staging fail after the account exists. A rerun must resume it.
     bad.write_text("PubkeyAuthentication no\n")
-    outpost(base, ok=False)
+    failure = outpost(base, ok=False)
+    assert "SSH include overridden" in failure, failure
     assert ":22 " in sh("ss -Hlnt") and state()["pending_admin"] == "ops"
     bad.unlink()
     passed("failed SSH staging leaves port 22 up")
@@ -160,6 +163,8 @@ def install():
     for proto in s["protocols"]:
         assert fetch(s, proto, s["users"]["user1"]), proto
         passed(f"HTTPS through {proto}")
+    assert "example.com" not in sh("journalctl -u vps-proxy")
+    passed("visited sites are not logged")
     sh("outpost revoke user1")
     assert not fetch(s, "vision", s["users"]["user1"]) and not fetch(s, "hy2", s["users"]["user1"])
     assert fetch(s, "vision", s["users"]["user2"]) and fetch(s, "hy2", s["users"]["user2"])
@@ -169,7 +174,7 @@ def install():
     menu = subprocess.Popen(["outpost"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
     time.sleep(1)
     sh("systemctl start vps-health.service")
-    assert json.loads(sh("echo '{\"action\":\"status\"}' | outpost fleet"))["users"] == ["user2"]
+    assert json.loads(sh('echo \'{"action":"status"}\' | outpost fleet'))["users"] == ["user2"]
     menu.kill()
     menu.wait()
     passed("health check and dashboard status work while the menu is open")

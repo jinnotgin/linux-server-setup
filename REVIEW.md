@@ -12,6 +12,9 @@ Two code reviews (line-level, and security/dashboard/docs) and two manual test s
 - A failed firewall or swap step could block later runs. An owner's `ufw limit` rule was replaced with a plain `allow`.
 - After a reboot, Ubuntu 24.04 was reported unhealthy until the first SSH login.
 - An interrupted revoke could later restore the credential.
+- On a stock Ubuntu 24.04 image the first run failed while staging SSH, because upgrading OpenSSH removed `/run/sshd`.
+- Package updates skipped new kernels. Setup now installs them and says when a reboot is needed.
+- Xray recorded every user's destinations in the journal. Access logging is now off.
 - Setup now waits for first-boot package updates and keeps local config files.
 
 ## Dashboard

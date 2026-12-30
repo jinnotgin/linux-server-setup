@@ -49,6 +49,7 @@ class Install(unittest.TestCase):
             ("write", lambda *args: None),
             ("save", lambda s: None),
             ("install_core", lambda: None),
+            ("apt_update", lambda: None),
             ("check_pair", lambda c: None),
             ("vendor", lambda *args: None),
         ]:

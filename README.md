@@ -170,7 +170,7 @@ To roll back, turn automatic updates off, then copy `/etc/outpost/outpost.previo
 
 **Publish a release.** Increase `RELEASE` in `setup.py`, commit all changes on main, then run `sh release.sh sign` and the push command it prints. Signing uses `~/.config/outpost/release` locally. Keep an offline backup and never upload the private key. The signed Git tag carries the installer signature.
 
-GitHub Actions tests pull requests, main and version tags. Only a version tag on main with matching version and valid signatures publishes `setup.py` and `setup.py.sig`. Each host independently checks the installer against its installed public key before updating.
+GitHub Actions tests pull requests, main and version tags. Only a version tag on main with matching version and valid signatures publishes `setup.py` and `setup.py.sig`. To retry publication, run the Outpost workflow from main with the signed tag while the installer and signing script are unchanged. Each host independently checks the installer against its installed public key before updating.
 
 VPS Kit and Server Kit installs are detected and keep their file names.
 

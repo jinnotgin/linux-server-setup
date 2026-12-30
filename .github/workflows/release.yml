@@ -1,5 +1,11 @@
 name: Outpost
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing signed version tag to publish
+        required: true
+        type: string
   pull_request:
   push:
     branches: [main]
@@ -20,8 +26,10 @@ jobs:
       - run: python3 tests/dashboard.py
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: test
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -33,11 +41,14 @@ jobs:
           persist-credentials: false
       - name: Verify signed tag and installer
         run: |
-          git merge-base --is-ancestor HEAD origin/main
-          sh release.sh verify "$GITHUB_REF_NAME" "$RUNNER_TEMP/dist"
+          [[ "$TAG" =~ ^v[1-9][0-9]*$ ]]
+          git merge-base --is-ancestor "refs/tags/$TAG" origin/main
+          git diff --exit-code HEAD "refs/tags/$TAG" -- setup.py release.sh
+          git checkout --detach "refs/tags/$TAG"
+          sh release.sh verify "$TAG" "$RUNNER_TEMP/dist"
       - name: Publish verified assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Outpost $GITHUB_REF_NAME" \
+          gh release create "$TAG" --verify-tag --title "Outpost $TAG" \
             --generate-notes "$RUNNER_TEMP/dist/setup.py" "$RUNNER_TEMP/dist/setup.py.sig"

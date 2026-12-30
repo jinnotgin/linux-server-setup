@@ -1,10 +1,12 @@
-# VPS Kit
+# Server Kit
 
 One Python 3 script for a fresh systemd VPS. Target systems are Debian 12/13 and Ubuntu 22.04/24.04 on amd64 or arm64. All four releases passed container tests on arm64. Use a disposable VM with provider console access before rolling this out. The script changes the host and cannot roll back an entire provisioning run.
 
+Existing installations retain their original state directory, firewall tags, SSH drop-in and swap file. When upgrading, install the new command and update any scheduled commands, deployment hooks, sudoers entries and forced SSH commands to use `/usr/local/sbin/server-kit`.
+
 ## Shared IPv4 and NAT VPS
 
-Choose **nat** when the provider forwards a few ports to your server. Copy the provider's actual mappings. VPS Kit does not change the provider firewall, request new forwards or verify upstream reachability. Keep the provider console and current SSH session available.
+Choose **nat** when the provider forwards a few ports to your server. Copy the provider's actual mappings. Server Kit does not change the provider firewall, request new forwards or verify upstream reachability. Keep the provider console and current SSH session available.
 
 For example, suppose SSH is forwarded from 35022 to 22 and you have one additional public number 35023 for both TCP and UDP. Configure your DNS and certificate first, then use the wizard or merge these fields into a private JSON config.
 
@@ -35,7 +37,7 @@ For example, suppose SSH is forwarded from 35022 to 22 and you have one addition
 Replace sample values. This example omits account creation and Tailscale enrollment. Add their configuration below or use interactive setup. The public hostname must resolve to the shared address. Supply a certificate matching that hostname for Hysteria 2. Vision uses TCP and Hysteria 2 uses UDP on local 2200. QR links advertise 35023. Direct and WARP logins use distinct credentials on each listener. WARP's application UDP limitations still apply.
 
 - Use comma-separated public ports, inclusive ranges or translated ranges. For example, `35023-35025:2200,35030` maps 35023–35025 to 2200–2202 and 35030 to itself. Limit each pool to 1024 entries. Leave UDP empty on TCP-only providers. Exclude SSH. Shadowsocks needs an identical TCP and UDP pair. The allocator retains existing assignments where possible. Reimport changed links after pool edits.
-- Use the **existing internal SSH port** for the `ssh` config field when creating an admin. Keep the provider forward. Log in from a second terminal with `ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -p 35022 ops@edge.example.org` in this example. Run `sudo --preserve-env=SSH_CONNECTION vps-kit finalize-ssh` there. Verify another fresh login. Finalization disables password and root access and preserves the internal listener. Do not close port 22 when it is the provider's SSH destination.
+- Use the **existing internal SSH port** for the `ssh` config field when creating an admin. Keep the provider forward. Log in from a second terminal with `ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -p 35022 ops@edge.example.org` in this example. Run `sudo --preserve-env=SSH_CONNECTION server-kit finalize-ssh` there. Verify another fresh login. Finalization disables password and root access and preserves the internal listener. Do not close port 22 when it is the provider's SSH destination.
 - Relay hosting defaults off on NAT. To opt in, include a UDP mapping with identical public and internal ports in the pool and set `network.relay` to that number. Tailscale can still use other relays without hosting one. The dashboard connects over Tailscale to the internal SSH port. On NAT hosts retaining 22, leave `tailscale_ssh` false so OpenSSH handles dashboard keys.
 - Use `dedicated` for normal public hosts, `dual` for dual-stack inventory, `ipv6` to bind proxies to a specific local IPv6 literal or `tailscale` to bind proxies to the node's Tailscale IPv4. The latter two use the supplied address as the client endpoint. They do not restrict management SSH. For TLS, the certificate needs to cover the endpoint. Dedicated and dual use the system's wildcard listeners.
 - **Migration** — New proxy installations share ports by default. Existing installs retain separate listeners on refresh, add and revoke. To migrate, reselect protocols and choose shared listeners or pass `"shared": true`. This rotates all credentials so old WARP clients cannot silently connect as direct clients. Reimport all profiles. NAT requires shared listeners. Keep a snapshot for rollback. When changing network settings on an active proxy, include its complete desired protocol and WARP configuration.
@@ -46,8 +48,8 @@ Replace sample values. This example omits account creation and Tailscale enrollm
 2. Copy `setup.py` to the host. Install Python 3 if absent. From the directory containing the file, run
 
    ```sh
-   sudo install -m 755 setup.py /usr/local/sbin/vps-kit
-   sudo vps-kit
+   sudo install -m 755 setup.py /usr/local/sbin/server-kit
+   sudo server-kit
    ```
 
 3. Choose a **new** sudo username, paste your public key and set a unique sudo password. While staging, the old SSH authentication policy still applies, including to the new account. Complete the next step promptly. If other components fail after staging, finish SSH separately.
@@ -56,10 +58,10 @@ Replace sample values. This example omits account creation and Tailscale enrollm
    ```sh
    ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -p 2222 ops@your-server
    sudo -v
-   sudo --preserve-env=SSH_CONNECTION vps-kit finalize-ssh
+   sudo --preserve-env=SSH_CONNECTION server-kit finalize-ssh
    ```
 
-5. Test another fresh login before ending your recovery session. Verify TCP 22 is closed publicly and remove it from the provider firewall. The script checks sshd configuration and listeners and attempts to restore its previous drop-in on failure. The environment check is a safeguard against mistakes, not proof of key authentication. Custom Match blocks and provider firewalls need independent review. For console recovery, move the VPS Kit SSH drop-in out of the sshd include directory, allow your recovery port in both firewalls, validate with `sshd -t`, reload systemd and restart the applicable SSH socket/service.
+5. Test another fresh login before ending your recovery session. Verify TCP 22 is closed publicly and remove it from the provider firewall. The script checks sshd configuration and listeners and attempts to restore its previous drop-in on failure. The environment check is a safeguard against mistakes, not proof of key authentication. Custom Match blocks and provider firewalls need independent review. For console recovery, move the Server Kit SSH drop-in out of the sshd include directory, allow your recovery port in both firewalls, validate with `sshd -t`, reload systemd and restart the applicable SSH socket/service.
 
 ## Profiles and ports
 
@@ -76,7 +78,7 @@ New installs use the third column for both paths on dedicated hosts. The last co
 | trojan | Trojan TLS | 8443 TCP | 8444 TCP |
 | ss | Shadowsocks 2022 AES-128-GCM | 8388 TCP/UDP | 8389 TCP/UDP |
 
-Open only the selected ports at the provider. The existing vless profile keeps its original ports. REALITY profiles share a generated server key pair and short ID. Supply a separate reachable TLS 1.3 hostname on port 443 for `target`, preferably a site you control supporting HTTP/2. These profiles don't need a local certificate. The hy2, vless and trojan options require an existing trusted full chain and matching unencrypted key, both absolute PEM paths matching the VPS hostname. Run `sudo vps-kit refresh` after renewal. Xray handles TLS directly. No certificate issuer or Nginx is installed.
+Open only the selected ports at the provider. The existing vless profile keeps its original ports. REALITY profiles share a generated server key pair and short ID. Supply a separate reachable TLS 1.3 hostname on port 443 for `target`, preferably a site you control supporting HTTP/2. These profiles don't need a local certificate. The hy2, vless and trojan options require an existing trusted full chain and matching unencrypted key, both absolute PEM paths matching the VPS hostname. Run `sudo server-kit refresh` after renewal. Xray handles TLS directly. No certificate issuer or Nginx is installed.
 
 [REALITY](https://github.com/XTLS/REALITY) and [XHTTP](https://github.com/XTLS/Xray-core/discussions/4113) are separate choices. XHTTP with REALITY remains optional given a [report of intermittent stalls](https://github.com/XTLS/Xray-core/discussions/7766) on this version. [Xray's native Hysteria transport](https://xtls.github.io/en/config/transports/hysteria.html) provides a QUIC alternative where UDP is usable. The pinned build warns about the deprecation of Trojan, Shadowsocks and the blackhole outbound. Retest before upgrading. [Independent measurements](https://gfw.report/publications/usenixsecurity25/en/) document selective QUIC blocking. No profile guarantees reachability. Test from the intended networks.
 
@@ -90,22 +92,22 @@ The transport to the VPS and the traffic leaving it are separate. Hysteria 2 alw
 
 ## Day two
 
-Run `sudo vps-kit` to see user IDs and the interactive menu. Changes restart Xray and interrupt active connections. QR codes and URIs are bearer credentials. Avoid shared terminals, session recording and screenshots. Use clients supporting XHTTP and Shadowsocks 2022 multi-user keys.
+Run `sudo server-kit` to see user IDs and the interactive menu. Changes restart Xray and interrupt active connections. QR codes and URIs are bearer credentials. Avoid shared terminals, session recording and screenshots. Use clients supporting XHTTP and Shadowsocks 2022 multi-user keys.
 
 ```sh
-sudo vps-kit add 2
-sudo vps-kit qr user1
-sudo vps-kit revoke user2
-sudo vps-kit check
-sudo vps-kit remove trojan
-sudo vps-kit remove warp
-sudo vps-kit remove proxy
-sudo vps-kit remove monitor
+sudo server-kit add 2
+sudo server-kit qr user1
+sudo server-kit revoke user2
+sudo server-kit check
+sudo server-kit remove trojan
+sudo server-kit remove warp
+sudo server-kit remove proxy
+sudo server-kit remove monitor
 ```
 
 Run only the actions you intend. Removing the last protocol or the whole proxy deletes all managed proxy credentials, generated configuration, unit and binary. Removing WARP profiles with `remove warp` also disconnects the managed client but leaves an external gateway alone. Removing the whole proxy leaves vendor clients alone. `remove tailscale` disables managed SSH and peer relay settings while retaining tailnet membership. Avoid running this from a Tailscale SSH session. Package repositories, shared packages, sudo users, hardening and firewall defaults remain. The script reconciles its tagged UFW rules. Review `ufw status verbose` afterward. It never purges the host or resets the firewall. Preserve a snapshot if full rollback is needed.
 
-State and TLS copies live in the root-only directory `/etc/vps-kit`. Protect backups. A fresh setup with no active swap adds a 512 MiB swap file and fstab entry. This needs a compatible filesystem, 1.5 GiB free and kernel permission. Restricted containers and some copy-on-write filesystems may reject it. Only use `remove swap` with enough available RAM to page everything back in.
+State and TLS copies live in the root-only directory `/etc/server-kit`. Protect backups. A fresh setup with no active swap adds a 512 MiB swap file and fstab entry. This needs a compatible filesystem, 1.5 GiB free and kernel permission. Restricted containers and some copy-on-write filesystems may reject it. Only use `remove swap` with enough available RAM to page everything back in.
 
 ## Configuration and fleet operation
 
@@ -114,7 +116,7 @@ Copy `example.json` to a private file, edit it, then run
 ```sh
 sudo install -m 600 example.json /root/vps.json
 sudoedit /root/vps.json
-sudo vps-kit --config /root/vps.json
+sudo server-kit --config /root/vps.json
 ```
 
 The example upgrades packages, enables UFW and installs the timer. It omits account creation and proxies. Optional JSON fields follow.

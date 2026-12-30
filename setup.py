@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small VPS manager for fresh Debian and Ubuntu hosts."""
+"""Server Kit manager for fresh Debian and Ubuntu hosts."""
 
 import argparse
 import base64
@@ -19,12 +19,14 @@ import uuid
 import zipfile
 from pathlib import Path
 
-ROOT = Path("/etc/vps-kit")
+# Keep the original state and ownership markers on existing installations.
+KIT = "vps-kit" if Path("/etc/vps-kit").is_dir() and not Path("/etc/server-kit").exists() else "server-kit"
+ROOT = Path("/etc") / KIT
 STATE = ROOT / "state.json"
 UNITS = Path("/etc/systemd/system")
 BIN = Path("/usr/local/bin/vps-xray")
-SSH = Path("/etc/ssh/sshd_config.d/00-vps-kit.conf")
-SWAP = Path("/vps-kit.swap")
+SSH = Path(f"/etc/ssh/sshd_config.d/00-{KIT}.conf")
+SWAP = Path(f"/{KIT}.swap")
 FSTAB = Path("/etc/fstab")
 SWAPS = Path("/proc/swaps")
 VERSION = "26.12.22"
@@ -81,7 +83,7 @@ def swap():
         return
     fstab = FSTAB
     require(
-        not SWAP.exists() and str(SWAP) not in fstab.read_text(), "Inspect inactive vps-kit swap first"
+        not SWAP.exists() and str(SWAP) not in fstab.read_text(), "Inspect inactive Server Kit swap first"
     )
     require(shutil.disk_usage("/").free > 1536 * 1024**2, "Need 1.5 GiB free for swap and packages")
     SWAP.touch(mode=0o600, exist_ok=False)
@@ -93,7 +95,7 @@ def swap():
         SWAP.unlink()
         raise
     with fstab.open("a") as f:
-        f.write(f"\n{SWAP} none swap sw 0 0 # vps-kit\n")
+        f.write(f"\n{SWAP} none swap sw 0 0 # {KIT}\n")
 
 
 def pool(spec):
@@ -237,12 +239,12 @@ def firewall(s):
     # Change only rules carrying our comment. Never delete a pre-existing allow.
     listing = out("ufw", "show", "added")
     owned = set(
-        re.findall(r"^ufw allow (\d+/(?:tcp|udp)) comment '?vps-kit'?\s*$", listing, re.MULTILINE)
+        re.findall(rf"^ufw allow (\d+/(?:tcp|udp)) comment '?{KIT}'?\s*$", listing, re.MULTILINE)
     )
     wanted = published(s)
     for port in sorted(wanted - owned):
         if not re.search(r"^ufw allow " + re.escape(port) + r"( |$)", listing, re.MULTILINE):
-            run("ufw", "allow", port, "comment", "vps-kit")
+            run("ufw", "allow", port, "comment", KIT)
     for port in sorted(owned - wanted):
         run("ufw", "--force", "delete", "allow", port)
     run("ufw", "default", "deny", "incoming")
@@ -517,12 +519,12 @@ def proxy(s):
     run(BIN, "run", "-test", "-config", candidate)
     unit(
         "vps-proxy.service",
-        """[Unit]
-Description=VPS proxy
+        f"""[Unit]
+Description=Server Kit proxy
 After=network.target
 [Service]
 DynamicUser=yes
-LoadCredential=xray.json:/etc/vps-kit/xray.json
+LoadCredential=xray.json:{ROOT}/xray.json
 ExecStart=/usr/local/bin/vps-xray run -config %d/xray.json
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -693,11 +695,11 @@ def monitor():
     write(ROOT / "check.py", Path(__file__).read_text())
     unit(
         "vps-health.service",
-        """[Unit]
-Description=Check VPS services
+        f"""[Unit]
+Description=Check Server Kit services
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /etc/vps-kit/check.py check
+ExecStart=/usr/bin/python3 {ROOT}/check.py check
 TimeoutStartSec=90
 """,
     )
@@ -718,7 +720,7 @@ WantedBy=timers.target
 def remove(s, what):
     if what == "swap":
         fstab = FSTAB
-        line = f"{SWAP} none swap sw 0 0 # vps-kit\n"
+        line = f"{SWAP} none swap sw 0 0 # {KIT}\n"
         require(line in fstab.read_text() and SWAP.is_file(), "No managed swap file")
         run("swapoff", SWAP)
         write(fstab, fstab.read_text().replace(line, ""), fstab.stat().st_mode & 0o777)

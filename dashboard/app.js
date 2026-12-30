@@ -137,7 +137,7 @@ async function load() {
 function networkDetails(n, row) {
   const net = n.network;
   if (!net)
-    return "<p>Network inventory unavailable. Update VPS Kit on this host.</p>";
+    return "<p>Network inventory unavailable. Update Server Kit on this host.</p>";
   return (
     "<h3>Network · " +
     escapeHTML(net.mode.toUpperCase()) +
@@ -211,7 +211,7 @@ $("tbody").onclick = (e) => {
   selected = e.target.dataset.node;
   details();
   $("#message").textContent =
-    "Retrieve QR codes on the server with vps-kit qr.";
+    "Retrieve QR codes on the server with server-kit qr.";
   $("dialog").showModal();
 };
 $("#details").onclick = async (e) => {

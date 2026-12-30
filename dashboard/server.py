@@ -120,7 +120,7 @@ def remote(name, request):
             "-p",
             str(node["port"]),
             "fleet@" + node["ip"],
-            "sudo -n /usr/local/sbin/vps-kit fleet",
+            "sudo -n /usr/local/sbin/server-kit fleet",
         ],
         input=json.dumps(request) + "\n",
         text=True,
@@ -148,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(code)
         if code == 401:
-            self.send_header("WWW-Authenticate", 'Basic realm="VPS Kit"')
+            self.send_header("WWW-Authenticate", 'Basic realm="Server Kit"')
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header(

@@ -249,7 +249,7 @@ commands = []
 def inventory(*args, **kwargs):
     commands.append(args)
     if args[:3] == ("ufw", "show", "added"):
-        return "ufw allow 22/tcp comment 'vps-kit'\nufw allow 8080/tcp\nufw allow 2222/tcp"
+        return "ufw allow 22/tcp comment 'server-kit'\nufw allow 8080/tcp\nufw allow 2222/tcp"
 
 
 v.run = inventory

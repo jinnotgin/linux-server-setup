@@ -1,10 +1,28 @@
 # Fleet console
 
-Shows every server in one place. Run it on a trusted machine in your tailnet with Python 3.10+ and OpenSSH, and never expose it publicly. To try it with sample data, run `python3 dashboard/server.py --demo` and open http://127.0.0.1:8765.
+A lightweight, loopback-only web dashboard for monitoring and managing your Outpost servers over Tailscale.
 
-## Controller setup
+- **What it can do:** View server health, memory, disk, port mappings, and conflicts; add or revoke proxy users; reload Xray.
+- **What it cannot do:** Read proxy credentials, run arbitrary commands, or change SSH/firewall/system configuration.
+- **Requirements:** A trusted controller machine on your tailnet with Python 3.10+ and OpenSSH. Never expose the dashboard publicly.
 
-Use a dedicated unprivileged account. In its private working directory run
+### Try demo mode
+
+Preview the interface with sample data (no servers or credentials needed):
+
+```sh
+python3 dashboard/server.py --demo
+```
+
+Then open `http://127.0.0.1:8765`.
+
+---
+
+## Setup
+
+### 1. Prepare the controller
+
+Create a dedicated unprivileged account on the controller (for example, `controller`). In a private working directory, generate an SSH key pair and a random dashboard password (at least 20 characters; both files must be mode `600`):
 
 ```sh
 umask 077
@@ -13,26 +31,28 @@ openssl rand -hex 24 > dashboard.pass
 cat fleet-key.pub
 ```
 
-Create `fleet.json` in that directory with each server's Tailscale IPv4 address and **internal** SSH port. Tailscale SSH must be off on servers that use port 22, or it intercepts the key.
+Create `fleet.json` in the same directory with each server's Tailscale IPv4 address (`100.64.0.0/10`) and **internal** SSH port:
 
 ```json
 {
-  "sg-edge-01": {"region":"Singapore", "ip":"100.90.10.11", "port":2222}
+  "sg-edge-01": {"region": "Singapore", "ip": "100.90.10.11", "port": 2222}
 }
 ```
 
-### Include the controller itself
+> **Note:** Disable Tailscale SSH on managed servers whose OpenSSH listens on port `22`, otherwise Tailscale SSH intercepts the fleet SSH key.
 
-If the dashboard runs on a server that Outpost also manages, add it with `local`. The dashboard then runs the command directly, without SSH or a key.
+#### Optional: include the controller itself
+
+If the controller machine is also managed by Outpost, add it with `"local": true` (omit `ip` and `port`). The dashboard runs `outpost fleet` locally via `sudo` instead of SSH:
 
 ```json
 {
-  "this-server": {"region":"Home", "local":true},
-  "sg-edge-01": {"region":"Singapore", "ip":"100.90.10.11", "port":2222}
+  "this-server": {"region": "Home", "local": true},
+  "sg-edge-01": {"region": "Singapore", "ip": "100.90.10.11", "port": 2222}
 }
 ```
 
-Allow only that command for the account running the dashboard, here `controller`. As root:
+As root on the controller, permit only that exact command for the dashboard account (`controller`):
 
 ```sh
 printf '%s\n' 'controller ALL=(root) NOPASSWD: /usr/local/sbin/outpost fleet' > /etc/sudoers.d/outpost-dashboard
@@ -40,9 +60,9 @@ chmod 440 /etc/sudoers.d/outpost-dashboard
 visudo -cf /etc/sudoers.d/outpost-dashboard
 ```
 
-## Each VPS
+### 2. Authorize the controller on each VPS
 
-As root, with Outpost already installed, replace the example address with the controller's Tailscale IPv4 address and paste its public key at the prompt.
+Run the following as root on each managed server (with Outpost already installed). Replace `100.90.10.10` with your **controller's** Tailscale IPv4 address and paste `fleet-key.pub` when prompted:
 
 ```sh
 useradd -m -s /bin/sh fleet
@@ -58,43 +78,79 @@ visudo -cf /etc/sudoers.d/vps-fleet.tmp && mv /etc/sudoers.d/vps-fleet.tmp /etc/
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-Keep these files owned by root. Anyone holding the controller key can add or revoke proxy users on every server, but cannot read credentials. To remove access, delete the `fleet` account and its sudoers file.
+**Security notes:**
 
-## Connect and run
+- Keep `/home/fleet/.ssh` and `authorized_keys` owned by `root` so the `fleet` account cannot alter its own restrictions.
+- Anyone holding `fleet-key` can add or revoke proxy users across all registered servers, but cannot read proxy credentials.
+- To revoke controller access on a VPS, delete the `fleet` user and `/etc/sudoers.d/vps-fleet`.
 
-The console runs in the foreground. To keep it running after logout, create `/etc/systemd/system/outpost-dashboard.service` on the controller, adjusting the account and paths, then run `sudo systemctl enable --now outpost-dashboard`.
+### 3. Verify SSH host keys
+
+The dashboard runs SSH with `StrictHostKeyChecking=yes`, so you must verify and record each server's host key **first**. From the controller account, test each server and compare its fingerprint against the `ssh-keygen -lf` output from step 2:
+
+```sh
+echo '{"action":"status"}' | ssh -F /dev/null -i fleet-key -p 2222 fleet@100.90.10.11
+```
+
+A working server returns a single line of JSON status.
+
+### 4. Start the dashboard and connect
+
+Start the server manually from the controller's working directory:
+
+```sh
+python3 /path/to/dashboard/server.py
+```
+
+Optional flags: `--port` (default `8765`), `--inventory` (`fleet.json`), `--key` (`fleet-key`), `--password` (`dashboard.pass`).
+
+#### Keep it running with systemd
+
+To run the dashboard in the background, create `/etc/systemd/system/outpost-dashboard.service` on the controller (adjust user and paths):
 
 ```ini
 [Unit]
 Description=Outpost dashboard
 After=network-online.target tailscaled.service
+
 [Service]
 User=controller
 WorkingDirectory=/home/controller/outpost
 ExecStart=/usr/bin/python3 /home/controller/linux-server-setup/dashboard/server.py
 Restart=on-failure
+
 [Install]
 WantedBy=multi-user.target
 ```
 
-From the controller account, verify the host key fingerprint against the one printed at the VPS console before accepting it. Repeat for each host.
+Enable and start it:
 
 ```sh
-echo '{"action":"status"}' | ssh -F /dev/null -i fleet-key -p 2222 fleet@100.90.10.11
-python3 /path/to/dashboard/server.py
+sudo systemctl enable --now outpost-dashboard
 ```
 
-From your workstation, use SSH forwarding over Tailscale. Keep the local and remote ports identical for the browser origin check.
+#### Access from your workstation
+
+Forward the port over SSH through Tailscale. **Use the same local and remote port number** so the browser's `Host` and `Origin` checks pass:
 
 ```sh
 ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 controller@controller-tailnet-name
 ```
 
-Open http://127.0.0.1:8765 and sign in as `admin` with the password from `dashboard.pass`.
+Open `http://127.0.0.1:8765` and sign in with username `admin` and the password from `dashboard.pass`.
+
+---
 
 ## Reading the status
 
-- **Degraded:** a managed service is down, Tailscale isn't connected, or two servers claim the same public port.
-- **Offline:** SSH failed or the reply was invalid. Check the key, the host key and that Outpost is up to date.
-- WARP and port mappings show what is configured, not whether traffic gets through.
-- If a change times out, check the server before repeating it.
+| Status | Meaning |
+|---|---|
+| **Healthy** | Server responded, all managed services are up, Tailscale is running (if managed), and no public port conflicts were found |
+| **Degraded** | A managed service is down, Tailscale is not connected, or two servers claim the same public IP and port |
+| **Checking** | Status check is still in progress (slow servers do not block faster ones) |
+| **Offline** | SSH failed or the reply was invalid; check `fleet-key`, `known_hosts`, Tailscale connectivity, and that Outpost is up to date |
+
+**Good to know:**
+
+- WARP status and port mappings show what is **configured**, not whether live traffic succeeds.
+- If an action (add, revoke, or refresh) times out, refresh and check the server before retrying.

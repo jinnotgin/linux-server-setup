@@ -1,127 +1,171 @@
 # Outpost
 
-Set up, secure and manage Linux servers from one place: hardened SSH, firewall, swap, Tailscale, proxies and health checks. Everything is optional, and you can rerun it to change your choices.
+Provision, harden, and manage Linux servers from a single script: staged SSH hardening, UFW firewall, swap, Tailscale, Xray proxies, and health monitoring. Every component is optional, and you can rerun Outpost at any time to change your setup.
 
-**Supported:** Debian 12/13 and Ubuntu 22.04/24.04 with systemd, on amd64 or arm64. No Docker on the server.
+**Supported platforms:** Debian 12/13 and Ubuntu 22.04/24.04 with systemd (`amd64` or `arm64`). No Docker required on the server.
 
 ## How it works
 
 ```text
  your computer ──SSH tunnel──▶ controller: dashboard/server.py
-                                      │  SSH over Tailscale, one permitted command
+                                      │  SSH over Tailscale (one restricted command)
                      ┌────────────────┼────────────────┐
                      ▼                ▼                ▼
                   VPS: outpost     VPS: outpost     VPS: outpost
                      │
                      ├─ sshd, UFW, swap, Tailscale   (configured in place)
-                     ├─ vps-proxy.service            (one Xray process, all profiles)
-                     └─ vps-health.timer             (check every 20 minutes)
+                     ├─ vps-proxy.service            (single Xray process, all profiles)
+                     └─ vps-health.timer             (health check every 20 minutes)
 ```
 
-- `setup.py` is the whole installer. It records what it manages in `/etc/outpost` (root only, contains secrets) and later runs change only those parts.
-- Each proxy user gets a direct login and, if WARP is enabled, a second one that exits through Cloudflare. If WARP is down, that login fails instead of exposing the server's address.
-- The old SSH access stays open until you log in with the new account and run `finalize-ssh`.
-- The [dashboard](dashboard/README.md) can read status, add or revoke proxy users and reload the proxy. Nothing else.
+- **Single-file installer:** `setup.py` is the entire tool. It stores managed state and secrets in `/etc/outpost` (root-only, mode `700`) and only modifies components it owns on later runs.
+- **Safe SSH rollout:** Existing SSH access stays open until you sign in with the new admin account and run `finalize-ssh`.
+- **Direct + WARP proxy profiles:** Each proxy user gets a direct profile and, when WARP is enabled, a second profile routed through Cloudflare WARP. If WARP goes down, the WARP profile fails closed instead of leaking the server's IP.
+- **Least-privilege fleet console:** The optional [fleet dashboard](dashboard/README.md) can view server status, add or revoke proxy users, and reload Xray—nothing else.
+
+---
 
 ## Quick start
 
-1. Take a snapshot, keep your SSH session open and have the provider's console ready. A run cannot be undone as a whole.
-2. In the provider's firewall, allow the new SSH port (default 2222) and the [proxy ports](#proxies) you choose.
-3. Copy `setup.py` to the server and run
+### Before you start
 
-   ```sh
-   sudo install -m 755 setup.py /usr/local/sbin/outpost
-   sudo outpost
-   ```
+1. Take a snapshot at your VPS provider, keep your current SSH session open, and make sure you have provider console access. A run cannot be rolled back as a whole.
+2. In your provider's firewall, allow your new SSH port (default `2222` if hardening SSH) and any [proxy ports](#proxies) you plan to use.
 
-4. If you created a new SSH admin, log in from a second terminal and close the old access:
+### Install and run
 
-   ```sh
-   ssh -p 2222 ops@your-server
-   sudo --preserve-env=SSH_CONNECTION outpost finalize-ssh
-   ```
+Copy `setup.py` to the server, install it, and launch the interactive wizard:
 
-5. Check that another fresh login works before closing the original session.
+```sh
+sudo install -m 755 setup.py /usr/local/sbin/outpost
+sudo outpost
+```
 
-### Servers already in use
+### How the wizard handles existing services
 
-The wizard labels each component **Managed** (recorded by Outpost), **External** (detected on the host) or **Missing** (no evidence found). Press Enter at `Review external components individually?` to skip them. Answer `y` to choose which ones to configure. Each external choice defaults to no. Existing swap is always left alone.
+Before prompting, the wizard scans the host and labels each component:
 
-Even a stock SSH server counts as external. To stage a new admin on a fresh VPS, choose review and opt into SSH. If you keep an external firewall, open the required ports yourself. Package upgrades default to off when external components are detected.
+| Label | Meaning | Default action |
+|---|---|---|
+| **Managed** | Previously configured by Outpost | Managed normally |
+| **External** | Detected on the host outside Outpost | Skipped unless you opt in |
+| **Missing** | No existing setup detected | Offered normally |
 
-Detection is best effort. It checks SSH settings, swap, firewall rules, Tailscale, WARP, Xray and common monitoring units. Custom installations may be missed. A listener on port 40001 alone does not verify a WARP gateway. Outpost checks a gateway when you choose to reuse it. When `ss` is available, setup checks new proxy ports for conflicts across all local addresses.
+At the `Review external components individually?` prompt:
 
-Discovery alone never adds a component to Outpost’s managed state. The wizard’s skip choices do not apply to `--config`. Review the fields in your JSON before running unattended setup.
+- Press **Enter** (`N`) to leave all external components untouched.
+- Answer **`y`** to review them one by one (each still defaults to `N`).
+
+> **Note for fresh servers:** Even a stock SSH server is labeled **External**, because Outpost cannot tell whether you customized it. To create a new sudo admin and harden SSH on a fresh VPS, answer `y` to review external components and opt into SSH.
+
+Additional safeguards when external components are detected:
+
+- Existing swap is always left alone.
+- Package upgrades default to **off**.
+- If you keep an external firewall, open the required ports yourself.
+- Detection is best-effort (checks `sshd -T`, active/configured swap, UFW/nftables/iptables, Tailscale, WARP, Xray, and common monitoring units) and never adds a component to Outpost's managed state unless you opt in.
+- A listener on port `40001` alone does not verify a WARP gateway; Outpost probes the gateway when you choose to reuse it.
+- When `ss` is available, setup checks new proxy ports for conflicts across all local addresses before making changes.
+
+### Finalize SSH hardening
+
+If you created a new SSH admin, open a **second** terminal, test the new login, and then lock down old SSH access:
+
+```sh
+ssh -p 2222 ops@your-server
+sudo --preserve-env=SSH_CONNECTION outpost finalize-ssh
+```
+
+Verify that another fresh SSH login succeeds before closing your original session.
+
+---
 
 ## Commands
 
-```sh
-sudo outpost                 # menu and setup wizard
-sudo outpost --config FILE   # unattended setup
-sudo outpost check
-sudo outpost add 2           # two more proxy users
-sudo outpost qr user1        # links and QR codes; treat them as passwords
-sudo outpost revoke user2
-sudo outpost refresh         # after renewing a certificate
-sudo outpost auto-update off # or on
-sudo outpost remove NAME     # proxy, a protocol, warp, tailscale, swap or monitor
-```
+| Command | Purpose |
+|---|---|
+| `sudo outpost` | Interactive menu and setup wizard |
+| `sudo outpost setup` | Run the setup wizard directly |
+| `sudo outpost --config FILE` | Run unattended setup from a `chmod 600` JSON file |
+| `sudo --preserve-env=SSH_CONNECTION outpost finalize-ssh` | Lock down SSH after testing the new admin session |
+| `sudo outpost check` | Verify managed services, listeners, Tailscale, and WARP |
+| `sudo outpost add N` | Add `N` proxy user credentials |
+| `sudo outpost qr USER` | Print share links and terminal QR codes for `USER` (treat as passwords) |
+| `sudo outpost revoke USER` | Revoke one proxy user (use `remove proxy` to remove the last user) |
+| `sudo outpost refresh` | Reload Xray (for example, after renewing a manual certificate) |
+| `sudo outpost remove NAME` | Remove `proxy`, a protocol (`vision`, `hy2`, `xreality`, `vless`, `trojan`, `ss`), `warp`, `tailscale`, `swap`, or `monitor` |
+| `sudo outpost self-update` | Check for and install a newer signed Outpost release now |
+| `sudo outpost auto-update on\|off` | Enable or disable daily automatic Outpost updates |
 
-Changing proxy users restarts the proxy and drops active connections. Removing components leaves installed packages, accounts, SSH hardening and your own firewall rules in place.
+**Side effects to keep in mind:**
 
-## If something goes wrong
+- Adding, revoking, or refreshing proxy users restarts `vps-proxy` and drops active proxy connections.
+- `remove` only tears down Outpost-managed units/config; it leaves installed packages, user accounts, SSH hardening, and your own firewall rules in place.
 
-- **Setup stopped part way.** Fix the reported problem and run it again with the same settings.
-- **Locked out of SSH.** From the provider console, run the following, then connect on port 22 again. Older installs use `00-server-kit.conf` or `00-vps-kit.conf`.
-
-  ```sh
-  mv /etc/ssh/sshd_config.d/00-outpost.conf /root/
-  ufw allow 22/tcp
-  sshd -t && systemctl daemon-reload
-  systemctl is-active -q ssh.socket && systemctl restart ssh.socket
-  systemctl restart ssh
-  ```
-
-- **Proxy down.** Run `sudo outpost check` and `journalctl -u vps-proxy`.
+---
 
 ## Proxies
 
-The defaults are `vless` and `hy2`. On small servers, measure memory under load.
+The default protocols are `vless` and `hy2`. On low-memory servers, measure memory usage under load before enabling multiple protocols or WARP.
 
-| Config ID | Profile | Direct / shared | Legacy WARP |
-|---|---|---|---|
-| vision | VLESS Vision REALITY | 10443 TCP | 10444 TCP |
-| hy2 | Hysteria 2 | 8443 UDP | 8444 UDP |
-| xreality | VLESS XHTTP REALITY | 11443 TCP | 11444 TCP |
-| vless | VLESS XHTTP TLS | 8443 TCP | 8444 TCP |
-| trojan | Trojan TLS | 9443 TCP | 9444 TCP |
-| ss | Shadowsocks 2022 AES-128-GCM | 8388 TCP/UDP | 8389 TCP/UDP |
+| Config ID | Protocol | Default port | Requirement | Notes |
+|---|---|---|---|---|
+| `vless` | VLESS XHTTP TLS | `8443/tcp` | [Certificate](#certificates) | Default; optional [CDN](#cdn) support |
+| `hy2` | Hysteria 2 | `8443/udp` | [Certificate](#certificates) | Default; uses QUIC ([selectively blocked in China](https://gfw.report/publications/usenixsecurity25/en/)) |
+| `vision` | VLESS Vision REALITY | `10443/tcp` | `target` host | No domain or certificate needed |
+| `xreality` | VLESS XHTTP REALITY | `11443/tcp` | `target` host | No domain or certificate needed; [known stalled-download report](https://github.com/XTLS/Xray-core/discussions/7766) |
+| `trojan` | Trojan TLS | `9443/tcp` | [Certificate](#certificates) | Deprecated by Xray |
+| `ss` | Shadowsocks 2022 AES-128-GCM | `8388/tcp+udp` | None | Deprecated by Xray |
 
-Direct and WARP logins share a port. The last column applies only to installs from before that change, until you pass `"shared": true`, which replaces all credentials.
-
-- `vision` and `xreality` need no domain or certificate, only a `target`: another site supporting TLS 1.3 and HTTP/2.
-- `hy2`, `vless` and `trojan` need a [certificate](#certificates).
-- `xreality` has a [report of stalled downloads](https://github.com/XTLS/Xray-core/discussions/7766). Xray has deprecated `trojan` and `ss`.
-- China [selectively blocks QUIC](https://gfw.report/publications/usenixsecurity25/en/), which `hy2` uses. No protocol guarantees access.
+- **No protocol guarantees access** on restrictive networks.
+- **REALITY (`vision`, `xreality`):** Set `target` to another hostname that supports TLS 1.3 and HTTP/2.
+- **Shared vs. legacy WARP ports:** New installs share a single port per protocol for both direct and WARP logins. Legacy installs from before shared listeners use `port + 1` (`10444`, `8444`, `11444`, `9444`, `8389`) for WARP until you pass `"shared": true`, which rotates all credentials (every client must reimport profiles).
 
 ### Certificates
 
-- **Automatic:** set `acme_email` and `dns_credentials`. This accepts the Let's Encrypt terms. The second is a root-owned, mode 600 file containing `dns_cloudflare_api_token = YOUR_TOKEN`, limited to DNS edits on the zones you need. Keep it in place, because renewal uses it. Each renewal briefly restarts the proxy.
-- **Manual:** set `cert` (full chain) and `key` to absolute PEM paths, and run `sudo outpost refresh` after renewing.
+Xray terminates TLS directly, so no Nginx or inbound HTTP validation port is required. The certificate must cover `sni` (which defaults to `host`) and `cdn` if configured.
 
-Xray handles TLS directly. Certbot checks twice daily using DNS-01, so no Nginx or inbound validation ports are needed. The certificate must cover `sni`, which defaults to `host`, and `cdn` if you use one.
+- **Automatic (Let's Encrypt DNS-01 via Cloudflare):** Set `acme_email` (accepts Let's Encrypt terms) and `dns_credentials`. The credentials file must be root-owned, mode `600`, and contain:
+
+  ```ini
+  dns_cloudflare_api_token = YOUR_TOKEN
+  ```
+
+  Scope the token to DNS edits on only the required zones, and keep the file in place for automatic renewals. Certbot checks twice daily; each actual renewal briefly restarts the proxy.
+- **Manual:** Set `cert` (fullchain PEM) and `key` (private key PEM) to absolute paths, and run `sudo outpost refresh` whenever you renew them.
 
 ### CDN
 
-`cdn` and `cdn_port` add a separate `vless` link through a CDN hostname. The default HTTPS port is 8443. Configure DNS, strict origin verification and any port translation with the provider. [Cloudflare's self-service terms](https://www.cloudflare.com/terms/) prohibit VPN and similar proxy services, so use this only where you have permission. The direct links still reveal the server's address, and `hy2` never uses the CDN.
+Setting `cdn` and `cdn_port` (default `8443`) adds an extra `vless` share link routed through a CDN hostname:
+
+- Configure DNS, strict origin TLS verification, and any port translation with your CDN provider.
+- Direct links still reveal the server's real IP, and `hy2` never uses the CDN.
+- [Cloudflare's self-service terms](https://www.cloudflare.com/terms/) prohibit VPN and proxy services; use a CDN only where permitted.
 
 ### WARP
 
-`hy2` and every other protocol can exit through WARP. Hysteria 2 uses UDP to reach the server. The managed WARP exit accepts Cloudflare’s terms, takes over the local WARP client and forwards only application TCP. For application UDP, set `warp_port` to a local WARP SOCKS5 gateway. Outpost checks UDP forwarding but cannot verify its exit IP.
+Every protocol—including `hy2`—can exit through Cloudflare WARP:
 
-## NAT VPS
+- **Managed WARP (`"warp": true`):** Accepts Cloudflare's terms, takes over the local `warp-cli` client on loopback port `40001`, and forwards **application TCP only** (Hysteria 2 still uses UDP between client and server).
+- **External WARP gateway (`"warp": true, "warp_port": PORT`):** Points Outpost at an existing local unauthenticated WARP SOCKS5 gateway that supports `UDP ASSOCIATE` for **application TCP + UDP**. Outpost probes UDP forwarding, though it cannot verify the UDP exit IP.
 
-Use this when the provider forwards only a few ports. In this example, public 35022 reaches SSH on 22, and public 35023 reaches 2200 for both TCP and UDP. The server also has its own IPv6 address, used on port 8443. Leave out `ipv6` and `ipv6_port` if yours has none.
+---
+
+## Network modes & NAT VPS
+
+Outpost supports five network modes under `network.mode`:
+
+| Mode | Use when |
+|---|---|
+| `dedicated` *(default)* | Standard server with a public IPv4 address |
+| `dual` | Server with public IPv4 and IPv6 |
+| `ipv6` | IPv6-only server; binds proxies to the address in `host` |
+| `tailscale` | Private tailnet-only proxies; binds to the server's Tailscale IPv4 (`100.64.0.0/10`) in `host` |
+| `nat` | Shared public IPv4 with limited provider-forwarded ports (requires `"shared": true`) |
+
+### NAT VPS example
+
+Use `nat` mode when your provider forwards only specific ports. In this example, public `35022` forwards to SSH on `22`, public `35023` forwards to local `2200` for TCP and UDP, and the server also serves proxies on its own IPv6 address on port `8443` (omit `ipv6` and `ipv6_port` if you do not have IPv6):
 
 ```json
 {
@@ -150,42 +194,95 @@ Use this when the provider forwards only a few ports. In this example, public 35
 }
 ```
 
-- If the provider forwards no TCP or no UDP, the affected protocol is offered over IPv6 only.
-- The firewall opens the forwarded local ports on IPv6 too. Block them at the provider if you want only 8443 reachable there.
-- Port lists accept `35023-35025:2200,35030` (public:local). Leave out the SSH port, and leave `udp` empty if the provider forwards only TCP. `ss` needs the same number on both.
-- To create an admin, set `ssh` to the existing internal port. Log in through the public port to finalize. The internal port stays open.
-- Leave `tailscale_ssh` off when SSH stays on port 22, or it will intercept the dashboard's connection.
-- Hosting a Tailscale relay needs a UDP forward with the same number on both sides, set as `network.relay`.
+**NAT rules and caveats:**
 
-Other modes are `dedicated` (default), `dual`, and `ipv6` or `tailscale`, which bind the proxies to the address in `host`.
+- **Port pools (`tcp`, `udp`):** Comma-separated entries like `35023-35025:2200,35030` (`public:local`, or `port` when both match). Exclude the SSH port, and leave `udp` empty if only TCP is forwarded. `ss` requires the same port number on both sides.
+- **IPv6 fallback:** If TCP or UDP forwarding is absent on IPv4, the affected protocol (`vless` or `hy2`) is served over IPv6 only. Note that UFW opens forwarded local ports on IPv6 as well—block them at the provider if you only want `ipv6_port` reachable on IPv6.
+- **SSH admin creation:** Set `ssh` to the existing `ssh_internal` port. Sign in through `ssh_external` to run `finalize-ssh`. The internal port remains open.
+- **Tailscale SSH:** Keep `"tailscale_ssh": false` when SSH stays on port `22`, otherwise Tailscale SSH intercepts the fleet dashboard's OpenSSH connection.
+- **Tailscale peer relay:** Requires a same-number UDP forward configured as `network.relay`.
 
-## Unattended setup
+---
 
-Start from `example.json`, save it with mode 600 and pass it to `--config`. Unmentioned parts stay as they are, except swap and automatic updates, which are on unless set to `false`.
+## Unattended setup (`--config`)
 
-| Fields | Notes |
+Start from [example.json](example.json), restrict its permissions, and pass it to `--config`:
+
+```sh
+chmod 600 config.json
+sudo outpost --config config.json
+```
+
+**Important differences from the interactive wizard:**
+
+- `--config` does **not** apply the wizard's external-component skip defaults—it executes whatever fields you specify. Review your JSON carefully before running it on an existing server. (Outpost still refuses to overwrite unmanaged `00-outpost.conf`, `vps-proxy`, `vps-health`, or occupied proxy ports.)
+- Omitted sections stay as they are, **except** `swap` (defaults to `true`) and `auto_update` (defaults to `true` on first install, or keeps its saved setting on reruns).
+
+### Configuration reference
+
+| Fields | Behavior |
 |---|---|
-| `admin`, `public_key`, `password`, `ssh` | New sudo account and SSH port. Delete the password from the file afterwards |
-| `protocols`, `host`, `target`, `count`, `warp`, and the certificate, CDN and IPv6 fields above | Replaces the enabled protocols and turns WARP off unless `warp` is true. `host` alone selects the default protocols. `count` applies only to the first install |
-| `tailscale`, `tailscale_key_file`, `tailscale_ssh` | Without a key file, setup prints a sign-in link. Set up Tailscale's own SSH and [relay](https://tailscale.com/docs/features/peer-relay) policies separately |
-| `monitor`, `heartbeat` | Checks every 20 minutes. Without a heartbeat URL, failures appear only in `journalctl -u vps-health` |
-| `auto_update` | On by default. See [Updates](#updates) |
-| `update`, `firewall` | Never removes packages or reboots |
+| `update`, `firewall`, `swap` | Package upgrades (never removes packages or reboots), UFW inbound deny, and 512 MiB swap file (`swap` defaults to `true`) |
+| `admin`, `public_key`, `password`, `ssh` | Stages a new sudo user and SSH port. Delete `password` from the JSON file afterward |
+| `network` | Network layout object (`mode`, and NAT fields `public_ip`, `ssh_external`, `ssh_internal`, `tcp`, `udp`, `relay`) |
+| `protocols`, `host`, `target`, `count`, `shared`, `warp`, `warp_port` | Replaces enabled protocols and turns WARP off unless `warp` is `true`. Providing `host` without `protocols` selects the default protocols. `count` applies only on first proxy install |
+| `sni`, `acme_email`, `dns_credentials`, `cert`, `key`, `cdn`, `cdn_port`, `ipv6`, `ipv6_port` | TLS certificate, CDN, and NAT IPv6 options (requires at least one TLS protocol) |
+| `tailscale`, `tailscale_key_file`, `tailscale_ssh` | Without a private `tailscale_key_file` (mode `600`), setup prints a sign-in URL. Configure Tailscale's own SSH and [peer relay](https://tailscale.com/docs/features/peer-relay) ACL policies separately |
+| `monitor`, `heartbeat` | Runs health checks every 20 minutes. Without an HTTPS `heartbeat` URL, failures are logged only to `journalctl -u vps-health` |
+| `auto_update` | Defaults to `true`. See [Updates & rollback](#updates--rollback) |
 
-## Updates
+---
 
-Each server checks the latest GitHub release daily and installs it only if it is newer and correctly signed. This updates Outpost itself, not Xray, system packages or the dashboard. Check now with `sudo outpost self-update`, and see past results with `journalctl -u outpost-update`.
+## Updates & rollback
 
-To roll back, turn automatic updates off, then copy `/etc/outpost/outpost.previous` over `/usr/local/sbin/outpost` (mode 755) and over `check.py` and `renew.py` in `/etc/outpost` if they exist (mode 600).
+Each host checks the latest GitHub release daily via `outpost-update.timer` and installs it only if the release number is higher and its Ed25519 signature matches the public key embedded in Outpost.
 
-**Publish a release.** Increase `RELEASE` in `setup.py`, commit all changes on main, then run `sh release.sh sign` and the push command it prints. Signing uses `~/.config/outpost/release` locally. Keep an offline backup and never upload the private key. The signed Git tag carries the installer signature.
+- **Scope:** Updates Outpost itself—not Xray, OS packages, or the fleet dashboard.
+- **Inspect or trigger:** Run `sudo outpost self-update` to check immediately, `journalctl -u outpost-update` to view history, or `sudo outpost auto-update off` to disable.
+- **Legacy installs:** Existing VPS Kit (`/etc/vps-kit`) and Server Kit (`/etc/server-kit`) installs are detected automatically and keep their original file names.
 
-GitHub Actions tests pull requests, main and version tags. Only a version tag on main with matching version and valid signatures publishes `setup.py` and `setup.py.sig`. To retry publication, run the Outpost workflow from main with the signed tag while the installer and signing script are unchanged. Each host independently checks the installer against its installed public key before updating.
+### Roll back an Outpost update
 
-VPS Kit and Server Kit installs are detected and keep their file names.
+1. Disable automatic updates: `sudo outpost auto-update off`
+2. Restore `/etc/outpost/outpost.previous` over `/usr/local/sbin/outpost` (mode `755`).
+3. If `/etc/outpost/check.py` or `/etc/outpost/renew.py` exist, copy `/etc/outpost/outpost.previous` over them too (mode `600`).
 
-## Tests
+---
 
-`python3 tests/network.py` and `python3 tests/dashboard.py` need only Python and OpenSSH. `tests/run.sh` (Docker) sends traffic through every profile. `tests/vm.sh ubuntu-22.04` ([Lima](https://lima-vm.io)) runs a full install, reboot and removal on a real VM, then deletes it.
+## Troubleshooting
 
-Not covered: real Tailscale and WARP sign-in, a real NAT provider, live certificate issuance, CDN routing, amd64, phone apps, and access from China. Try one disposable server first.
+- **Setup stopped partway:** Fix the reported error and rerun with the same settings.
+- **Proxy is down:** Run `sudo outpost check` and inspect `journalctl -u vps-proxy`.
+- **Locked out of SSH:** Open your VPS provider's console and run the commands below to restore port `22` access (older installs use `00-server-kit.conf` or `00-vps-kit.conf`):
+
+  ```sh
+  mv /etc/ssh/sshd_config.d/00-outpost.conf /root/
+  ufw allow 22/tcp
+  sshd -t && systemctl daemon-reload
+  systemctl is-active -q ssh.socket && systemctl restart ssh.socket
+  systemctl restart ssh
+  ```
+
+---
+
+## Development
+
+### Tests
+
+| Command | Requirements | Coverage |
+|---|---|---|
+| `python3 tests/network.py` | Python, OpenSSH | Network allocation, inventory detection, setup/rerun, update verification |
+| `python3 tests/dashboard.py` | Python, OpenSSH | Fleet console API, auth, conflict detection |
+| `tests/run.sh` | Docker | End-to-end proxy traffic across every protocol |
+| `tests/vm.sh ubuntu-22.04` | [Lima](https://lima-vm.io) | Full install, reboot, and removal on a real VM (deleted afterward) |
+
+**Not covered by automated tests:** live Tailscale or WARP sign-in, real NAT providers, live Let's Encrypt issuance, CDN routing, `amd64` full-install tests, mobile clients, and real-world access from China. Test changes on a disposable server first.
+
+### Publishing a release
+
+1. Increment `RELEASE` in `setup.py` and commit all changes on `main`.
+2. Run `sh release.sh sign`, then run the `git push --atomic ...` command it prints.
+   - Local signing uses `~/.config/outpost/release` (keep an offline backup; never upload the private key).
+   - The signed Git tag embeds the installer signature.
+3. GitHub Actions tests pull requests, `main`, and version tags. Only a signed version tag on `main` whose `RELEASE` number and signatures match publishes `setup.py` and `setup.py.sig`.
+   - To retry a failed publication, re-run the Outpost workflow from `main` with the signed tag while `setup.py` and `release.sh` are unchanged.
